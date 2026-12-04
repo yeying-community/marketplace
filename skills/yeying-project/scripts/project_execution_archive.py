@@ -152,52 +152,134 @@ def render_collapsed(label: str, value: Any) -> list[str]:
     ]
 
 
+def client_session_metadata(state: dict[str, Any]) -> dict[str, Any]:
+    supplied = state.get("client_session_id")
+    if isinstance(supplied, str) and supplied.strip():
+        return {
+            "clientSessionId": supplied.strip(),
+            "clientSessionIdStatus": "captured",
+        }
+
+    manifest = state.get("manifest")
+    if isinstance(manifest, dict):
+        manifest_id = manifest.get("clientSessionId")
+        if isinstance(manifest_id, str) and manifest_id.strip():
+            return {
+                "clientSessionId": manifest_id.strip(),
+                "clientSessionIdStatus": "captured",
+            }
+
+    session_ids = set()
+    for record in state.get("records", []):
+        metadata = record.get("metadata") if isinstance(record, dict) else None
+        session_id = metadata.get("session_id") if isinstance(metadata, dict) else None
+        if isinstance(session_id, str) and session_id.strip():
+            session_ids.add(session_id.strip())
+
+    if len(session_ids) == 1:
+        return {
+            "clientSessionId": next(iter(session_ids)),
+            "clientSessionIdStatus": "captured",
+        }
+    if session_ids:
+        return {
+            "clientSessionIdStatus": "multiple_candidates",
+            "clientSessionCandidates": sorted(session_ids),
+        }
+    return {"clientSessionIdStatus": "not_captured"}
+
+
+def format_client_session_id(metadata: dict[str, Any]) -> str:
+    session_id = metadata.get("clientSessionId")
+    if isinstance(session_id, str) and session_id:
+        return f"`{session_id}`"
+    candidates = metadata.get("clientSessionCandidates")
+    if isinstance(candidates, list) and candidates:
+        values = "、".join(f"`{value}`" for value in candidates)
+        return f"存在多个候选值，需要人工确认。{values}"
+    return "未采集"
+
+
+def format_models(agent: dict[str, Any]) -> str:
+    models = [item for item in agent.get("models", []) if item.get("id")]
+    if not models:
+        reason = agent.get("model_missing_reason")
+        if reason == "host did not expose the active model":
+            reason = "宿主未提供当前模型 ID"
+        return f"未采集（{reason}）" if reason else "未采集"
+    labels = []
+    for model in models:
+        role = "主模型" if model.get("role") == "primary" else "参与模型"
+        labels.append(f"`{model['id']}`（{role}）")
+    return "、".join(labels)
+
+
 def render_markdown(state: dict[str, Any]) -> str:
     agent = ensure_state_agent_context(state)
-    model_names = ", ".join(
-        f"{item.get('id')} ({item.get('role', 'participant')})"
-        for item in agent.get("models", [])
-        if item.get("id")
-    ) or "unknown"
+    session = client_session_metadata(state)
+    lifecycle = state.get("lifecycle") or {}
+    state_labels = {
+        "running": "进行中",
+        "succeeded": "已完成",
+        "incomplete": "未完整采集",
+    }
+    complete_label = "是" if state.get("complete") else "否"
+    missing_items = "、".join(state.get("missing", [])) or "无"
     lines = [
-        f"# Project 任务执行归档",
+        "# Project 任务执行记录",
         "",
-        f"- Project: `{state['project_id']}`",
-        f"- Task: `{state['task_id']}`",
-        f"- Execution: `{state['execution_id']}`",
-        f"- Source: `{agent.get('source_tool') or 'unknown'}`",
-        f"- Client version: `{agent.get('client_version') or 'unknown'}`",
-        f"- Models: `{model_names}`",
-        f"- Model missing reason: `{agent.get('model_missing_reason') or 'none'}`",
-        f"- Started: `{state['started_at']}`",
-        f"- Finished: `{state.get('finished_at') or 'running'}`",
-        f"- Status: `{state['status']}`",
+        f"- Project 任务 `{state['project_id']} / {state['task_id']}`",
+        f"- 执行批次 `{state['execution_id']}`",
+        f"- 执行工具 `{agent.get('source_tool') or '未提供'}`",
+        f"- 客户端会话 ID {format_client_session_id(session)}",
+        f"- 执行模型 {format_models(agent)}",
+        f"- 客户端版本 `{agent.get('client_version') or '未提供'}`",
+        f"- 生命周期阶段 `{lifecycle.get('stage') or '未记录'}`",
+        f"- 开始时间 `{state['started_at']}`",
+        f"- 结束时间 `{state.get('finished_at') or '进行中'}`",
+        f"- 执行状态 `{state_labels.get(state.get('status'), state.get('status', '未知'))}`",
         "",
-        "## Completeness",
+        "## 归档完整性",
         "",
-        f"- complete: `{str(state.get('complete', False)).lower()}`",
-        f"- missing: `{', '.join(state.get('missing', [])) or 'none'}`",
+        f"- 完整采集 `{complete_label}`",
+        f"- 未采集内容 `{missing_items}`",
         "",
-        f"- captured records: `{len(state.get('records', []))}` (原始记录默认折叠，JSON transcript 保留脱敏详情)",
+        f"- 已记录会话条目 `{len(state.get('records', []))}`。展开条目可查看脱敏后的消息和工具事件。",
         "",
     ]
     if state.get("summary"):
-        lines += ["## Summary", "", str(state["summary"]), ""]
+        lines += ["## 工作摘要", "", str(state["summary"]), ""]
     if state.get("result"):
-        lines += ["## Result", "", render_content(state["result"]), ""]
+        lines += ["## 执行结果", "", render_content(state["result"]), ""]
     if state.get("lifecycle"):
-        lines += ["## Development Lifecycle", "", render_content(state["lifecycle"]), ""]
-    for section, label in (("repository", "Repository"), ("commits", "Commits"), ("pull_requests", "Pull Requests"), ("verification", "Verification")):
+        lines += ["## 研发生命周期详情", ""]
+        lines += render_collapsed("展开结构化生命周期记录", state["lifecycle"])
+    sections = (
+        ("repository", "仓库信息"),
+        ("commits", "提交记录"),
+        ("pull_requests", "Pull Request"),
+        ("verification", "验证结果"),
+    )
+    for section, label in sections:
         if state.get(section):
-            lines += [f"## {label}", "", render_content(state[section]), ""]
-    lines += ["## Records", "", "原始事件按条目折叠，先阅读摘要，需要审计时再展开。", ""]
+            lines += [f"## {label}", ""]
+            lines += render_collapsed(f"展开{label}", state[section])
+    lines += ["## 会话记录", "", "每条记录默认收起，展开后可查看完整的脱敏内容。", ""]
+    role_labels = {
+        "user": "用户",
+        "assistant": "助手",
+        "tool": "工具",
+        "tool_result": "工具结果",
+        "event": "事件",
+    }
     for index, record in enumerate(state.get("records", []), 1):
-        role = record.get("role") or record.get("kind") or "event"
-        kind = record.get("kind") or "message"
+        role = record.get("role") or record.get("kind") or "事件"
+        role = role_labels.get(role, role)
+        kind = record.get("kind") or "消息"
         lines += [f"### {index}. {role} / {kind}", ""]
-        lines += render_collapsed("查看原始记录", record.get("content", record))
+        lines += render_collapsed("展开记录详情", record.get("content", record))
     if state.get("attachments"):
-        lines += ["## Attachment References", ""]
+        lines += ["## 附件引用", ""]
         for attachment in state["attachments"]:
             lines.append(f"- `{attachment.get('name', 'attachment')}`: {attachment.get('uri', '')}")
         lines.append("")
@@ -210,17 +292,8 @@ def finalize_state(state: dict[str, Any], output_dir: Path) -> dict[str, Any]:
         agent["model_missing_reason"] = "host did not expose the active model"
     output_dir.mkdir(parents=True, exist_ok=True)
     state["records"] = redact(state.get("records", []))
-    # Only promote a single unambiguous client session to the archive index.
-    session_ids = set()
-    for record in state["records"]:
-        metadata = record.get("metadata") if isinstance(record, dict) else None
-        if isinstance(metadata, dict) and isinstance(metadata.get("session_id"), str):
-            session_ids.add(metadata["session_id"].strip())
-    session_ids.discard("")
-    session_id = state.get("client_session_id")
-    if not session_id and len(session_ids) == 1:
-        session_id = session_ids.pop()
-    session_fields = {"clientSessionId": session_id} if session_id else {}
+    session_fields = client_session_metadata(state)
+    state["client_session_metadata"] = session_fields
     state["attachments"] = redact(state.get("attachments", []))
     if state.get("summary") is not None:
         state["summary"] = redact(state["summary"])
@@ -355,12 +428,15 @@ def publish(
     message_text = json.dumps(messages, ensure_ascii=False)
     comment_sent = marker in message_text
     if not comment_sent:
+        session = state.get("client_session_metadata") or client_session_metadata(state)
+        execution_status = "已完成" if state.get("complete") else "未完整采集"
         comment = (
-            f"{marker} 执行过程已归档。\n\n"
-            f"执行工具：`{agent.get('source_tool') or 'unknown'}`；"
-            f"主模型：`{model_name or 'unknown'}`。\n"
-            f"状态：{state['status']}；完整：{str(state.get('complete', False)).lower()}。\n"
-            "详见任务附件中的执行摘要和清单。"
+            f"{marker} AI 执行记录已归档。\n\n"
+            f"- 执行工具 `{agent.get('source_tool') or '未提供'}`\n"
+            f"- 客户端会话 ID {format_client_session_id(session)}\n"
+            f"- 执行模型 {format_models(agent)}\n"
+            f"- 执行状态 `{execution_status}`\n\n"
+            "先阅读 `transcript.md` 查看摘要和结果，展开条目可查看会话记录。"
         )
         params = {
             "dialog_id": dialog_id, "text": comment, "text_type": "md",

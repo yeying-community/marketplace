@@ -81,7 +81,7 @@ class ExecutionArchiveTest(unittest.TestCase):
             state = archive.finalize_state(state, archive_dir)
             archive.write_json(state_path, state)
             transcript_md = (archive_dir / "transcript.md").read_text(encoding="utf-8")
-            self.assertIn("原始记录默认折叠", transcript_md)
+            self.assertIn("每条记录默认收起", transcript_md)
             self.assertIn("<details>", transcript_md)
             self.assertNotIn('details open', transcript_md)
             transcript = (archive_dir / "transcript.json").read_text(encoding="utf-8")
@@ -96,6 +96,69 @@ class ExecutionArchiveTest(unittest.TestCase):
             self.assertEqual(transcript_data["lifecycle"]["stage"], "verification")
             for item in manifest["files"]:
                 self.assertEqual(item["sha256"], hashlib.sha256((archive_dir / item["name"]).read_bytes()).hexdigest())
+
+    def test_finalize_shows_client_session_model_and_readable_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_dir = Path(tmp) / "archive"
+            state = {
+                "schema": archive.SCHEMA,
+                "project_id": 8,
+                "task_id": 123,
+                "execution_id": "exec-readable",
+                "source_tool": "codex",
+                "model": "gpt-test",
+                "client_session_id": "codex-session-123",
+                "started_at": archive.now(),
+                "status": "running",
+                "complete": True,
+                "missing": [],
+                "records": [{"role": "user", "content": "Check the task"}],
+                "attachments": [],
+            }
+
+            archive.finalize_state(state, archive_dir)
+
+            markdown = (archive_dir / "transcript.md").read_text(encoding="utf-8")
+            manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+            transcript = json.loads((archive_dir / "transcript.json").read_text(encoding="utf-8"))
+            self.assertIn("Project 任务执行记录", markdown)
+            self.assertIn("`codex-session-123`", markdown)
+            self.assertIn("`gpt-test`（主模型）", markdown)
+            self.assertIn("## 会话记录", markdown)
+            self.assertEqual(manifest["clientSessionId"], "codex-session-123")
+            self.assertEqual(manifest["clientSessionIdStatus"], "captured")
+            self.assertEqual(transcript["conversation"]["clientSessionId"], "codex-session-123")
+
+    def test_finalize_lists_multiple_session_candidates_without_guessing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive_dir = Path(tmp) / "archive"
+            state = {
+                "schema": archive.SCHEMA,
+                "project_id": 8,
+                "task_id": 123,
+                "execution_id": "exec-multiple-sessions",
+                "source_tool": "codex",
+                "model": "gpt-test",
+                "started_at": archive.now(),
+                "status": "running",
+                "complete": False,
+                "missing": ["host session binding"],
+                "records": [
+                    {"role": "event", "metadata": {"session_id": "thread-a"}},
+                    {"role": "event", "metadata": {"session_id": "thread-b"}},
+                ],
+                "attachments": [],
+            }
+
+            archive.finalize_state(state, archive_dir)
+
+            markdown = (archive_dir / "transcript.md").read_text(encoding="utf-8")
+            manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("clientSessionId", manifest)
+            self.assertEqual(manifest["clientSessionIdStatus"], "multiple_candidates")
+            self.assertEqual(manifest["clientSessionCandidates"], ["thread-a", "thread-b"])
+            self.assertIn("`thread-a`", markdown)
+            self.assertIn("`thread-b`", markdown)
 
     def test_finalize_records_reason_when_model_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +184,8 @@ class ExecutionArchiveTest(unittest.TestCase):
             manifest = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["agent"]["models"], [])
             self.assertNotIn("clientSessionId", manifest)
+            self.assertEqual(manifest["clientSessionIdStatus"], "not_captured")
+            self.assertIn("执行模型 未采集（宿主未提供当前模型 ID）", (archive_dir / "transcript.md").read_text(encoding="utf-8"))
             self.assertEqual(
                 manifest["agent"]["model_missing_reason"],
                 "host did not expose the active model",
@@ -161,6 +226,7 @@ class ExecutionArchiveTest(unittest.TestCase):
                 "execution_id": "exec-test-002",
                 "source_tool": "test",
                 "model": "test-model",
+                "client_session_id": "session-test-002",
                 "started_at": archive.now(),
                 "status": "succeeded",
                 "complete": True,
@@ -208,7 +274,9 @@ class ExecutionArchiveTest(unittest.TestCase):
             self.assertTrue(all(item["reused"] is False for item in first["files"]))
             self.assertTrue(all(item["reused"] is True for item in second["files"]))
             self.assertEqual(len(comments), 1)
-            self.assertIn("主模型：`test-model`", comments[0])
+            self.assertIn("执行工具 `test`", comments[0])
+            self.assertIn("客户端会话 ID `session-test-002`", comments[0])
+            self.assertIn("执行模型 `test-model`（主模型）", comments[0])
             self.assertEqual(sent_params[0]["model_name"], "test-model")
 
 

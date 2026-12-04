@@ -80,7 +80,7 @@ python3 scripts/project_lifecycle.py archive-link --state /path/to/repository/.p
 python3 scripts/project_lifecycle.py advance --state /path/to/repository/.project/lifecycle-123.json --to implementation
 
 # Task execution archive
-python3 scripts/project_execution_archive.py start --project-id 8 --task-id 123 --source-tool codex --model "<model-id>" --state /path/to/repository/.project/execution-123.json --output-dir /path/to/repository/.project/execution-123 --lifecycle-file /path/to/repository/.project/lifecycle-123.json
+python3 scripts/project_execution_archive.py start --project-id 8 --task-id 123 --source-tool codex --model "<model-id>" --session-id "<native-session-id>" --state /path/to/repository/.project/execution-123.json --output-dir /path/to/repository/.project/execution-123 --lifecycle-file /path/to/repository/.project/lifecycle-123.json
 python3 scripts/project_execution_archive.py append --state /path/to/repository/.project/execution-123.json --role user --content "用户请求"
 python3 scripts/project_execution_archive.py finalize --state /path/to/repository/.project/execution-123.json --incomplete --missing "平台隐藏上下文"
 python3 scripts/project_execution_archive.py publish --state /path/to/repository/.project/execution-123.json
@@ -153,7 +153,7 @@ Task comments, lifecycle record publication, and execution archive publication a
 
 ## Task Execution Archive
 
-Record the client, host-reported model and optional native session ID once per execution. Pass a known client session ID with `--session-id` when starting the archive or let the capture bridge index it from client events. Use the archive manifest to look it up for local recovery. See [execution archive](references/execution-archive.md) for availability and recovery conditions.
+Record the client, host-reported model and optional native session ID once per execution. Pass a known client session ID with `--session-id` when starting the archive or let the capture bridge index it from client events. The task conversation and `transcript.md` display the execution tool, model, and captured session ID. If no ID was received, they say that it was not collected. Never infer an ID. Use the archive manifest to look it up for local recovery. See [execution archive](references/execution-archive.md) for availability and recovery conditions.
 
 When an AI client or Agent is carrying out a concrete Project task, preserve the complete history available to the caller: user messages, assistant messages, tool calls, tool results, attachment references, decisions, and the final result. Start an `executionId`, append records as they become available, finalize the three archive files, then publish them to the task. The archive must be marked incomplete when the host cannot expose hidden context or full tool output. Use the same `executionId` for retries so publication can verify and reuse existing task attachments.
 

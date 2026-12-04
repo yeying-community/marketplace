@@ -13,7 +13,7 @@
 - 使用带任务 ID 后缀的本地文件隔离并行任务。
 - 记录分析、审批、文档、验证、提交和 PR 结果。
 - 在任务中简要反馈决策、阻塞与验证结果。长期方案沉淀在被改项目的 `docs/`，任务链接到评审版本或 PR。
-- 按执行归档客户端、宿主提供的模型、可选的原生会话 ID 及脱敏明细。参见[任务反馈规则](references/lifecycle.md)和[本地会话恢复说明](references/execution-archive.md)。
+- 在任务会话摘要和 Markdown 归档中展示执行工具、模型与原生会话 ID；无法采集时明确标记。参见[任务反馈规则](references/lifecycle.md)和[本地会话恢复说明](references/execution-archive.md)。
 - 管理 Project 文件柜并发布经过审阅的本地文档。
 
 ### 配置

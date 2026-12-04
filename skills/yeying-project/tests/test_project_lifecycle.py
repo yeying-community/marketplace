@@ -113,6 +113,64 @@ class LifecycleTest(unittest.TestCase):
         self.assertNotIn("审计明细", rendered)
         self.assertEqual(record["data"]["comparison"]["internal"], "审计明细")
 
+    def test_solution_comment_formats_criteria_as_list_and_shows_provenance(self):
+        state = self.state()
+        state["agent"] = {
+            "source_tool": "claude",
+            "models": [{"id": "claude-test", "role": "primary"}],
+        }
+        record = {
+            "kind": "solution",
+            "recorded_at": "2026-01-01T00:00:00Z",
+            "sha256": "b" * 64,
+            "data": {
+                "recommendation": "按机器分阶段",
+                "acceptance_criteria": ["每台机器独立分析", "后续实现跨机关联"],
+            },
+        }
+
+        rendered = lifecycle.render_record_comment(state, record)
+
+        self.assertIn("**验收标准**\n\n- 每台机器独立分析\n- 后续实现跨机关联", rendered)
+        self.assertIn("**执行工具** `claude` · **模型** `claude-test`", rendered)
+
+    def test_record_uses_current_agent_metadata_instead_of_stale_task_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "lifecycle.json"
+            record_path = root / "solution.json"
+            state = self.state()
+            state["agent"] = {
+                "source_tool": "codex",
+                "models": [{"id": "old-model", "role": "primary"}],
+                "model_missing_reason": None,
+            }
+            state["model"] = "old-model"
+            lifecycle.write_json(state_path, state)
+            record_path.write_text(json.dumps({
+                "options": [],
+                "comparison": {},
+                "recommendation": "本次方案",
+                "acceptance_criteria": ["模型不可得时应明确标记"],
+                "test_plan": ["检查任务评论"],
+            }), encoding="utf-8")
+            argv = [
+                "project_lifecycle.py", "record", "--state", str(state_path),
+                "--kind", "solution", "--file", str(record_path),
+                "--source-tool", "codex",
+            ]
+
+            with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"):
+                self.assertEqual(lifecycle.main(), 0)
+
+            updated = lifecycle.load_state(state_path)
+            record = lifecycle.record_for(updated, "solution")
+            self.assertEqual(updated["agent"]["models"], [])
+            self.assertEqual(updated["model"], None)
+            self.assertEqual(updated["agent"]["model_missing_reason"], "host did not expose the active model")
+            self.assertEqual(record["data"]["agent"]["source_tool"], "codex")
+            self.assertEqual(record["data"]["agent"]["models"], [])
+
     def test_record_requires_contract_fields_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -146,7 +204,13 @@ class LifecycleTest(unittest.TestCase):
             "kind": "solution",
             "recorded_at": "2026-01-01T00:00:00Z",
             "sha256": "a" * 64,
-            "data": {"recommendation": "A"},
+            "data": {
+                "recommendation": "A",
+                "agent": {
+                    "source_tool": "codex",
+                    "models": [{"id": "gpt-this-run", "role": "primary"}],
+                },
+            },
         }
         with mock.patch.object(lifecycle, "load_config", return_value={"url": "https://example.invalid"}), \
              mock.patch.object(lifecycle, "ensure_task_dialog_id", return_value=456) as ensure_dialog, \
@@ -157,7 +221,8 @@ class LifecycleTest(unittest.TestCase):
             self.assertTrue(lifecycle.publish_record(state, record))
             ensure_dialog.assert_called_once_with({"url": "https://example.invalid"}, 123)
             sent = request.call_args_list[1].args[3]
-            self.assertEqual(sent["model_name"], "gpt-test")
+            self.assertEqual(sent["model_name"], "gpt-this-run")
+            self.assertIn("**执行工具** `codex` · **模型** `gpt-this-run`", sent["text"])
             request.side_effect = [[lifecycle.render_record_comment(state, record)]]
             self.assertFalse(lifecycle.publish_record(state, record))
             self.assertEqual(ensure_dialog.call_count, 2)
@@ -176,6 +241,8 @@ class LifecycleTest(unittest.TestCase):
                 "complete": False,
                 "sourceTool": "codex",
                 "model": "gpt-test",
+                "clientSessionId": "native-session-123",
+                "clientSessionIdStatus": "captured",
                 "agent": {
                     "source_tool": "codex",
                     "client_version": "1.0",
@@ -191,9 +258,14 @@ class LifecycleTest(unittest.TestCase):
             self.assertFalse(payload["complete"])
             self.assertEqual(payload["source_tool"], "codex")
             self.assertEqual(payload["model"], "gpt-test")
+            self.assertEqual(payload["client_session_id"], "native-session-123")
+            self.assertEqual(payload["client_session_id_status"], "captured")
             self.assertEqual(payload["agent"]["models"][0]["id"], "gpt-test")
             record = lifecycle.add_record(state, "execution_archive", payload, manifest)
             self.assertEqual(record["kind"], "execution_archive")
+            rendered = lifecycle.render_record_comment(state, record)
+            self.assertIn("客户端会话 ID `native-session-123`", rendered)
+            self.assertIn("主模型 `gpt-test`", rendered)
 
     def test_initialize_allows_parallel_task_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:

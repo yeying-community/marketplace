@@ -35,7 +35,7 @@ python3 scripts/project_execution_archive.py publish \
 
 ## Agent 与模型信息
 
-每次执行的 `manifest.json` 记录客户端、主模型和 `executionId`。宿主提供可用于本地定位的会话 ID 时，可在 `start`、批量采集或首次 Hook 事件上指定 `--session-id`。省略时，归档从已采集事件中提取唯一的原生会话 ID（包括 Codex 的 `thread.started.thread_id` 和 Claude 的 `session_id`）。存在多个候选时保留事件明细。清单与 `transcript.json` 的 `conversation` 使用可选字段 `clientSessionId`；未提供的模型按下述缺失规则处理。
+每次执行的 `manifest.json` 记录客户端、主模型和 `executionId`。宿主提供可用于本地定位的会话 ID 时，可在 `start`、批量采集或首次 Hook 事件上指定 `--session-id`。省略时，归档从已采集事件中提取唯一的原生会话 ID（包括 Codex 的 `thread.started.thread_id` 和 Claude 的 `session_id`）。存在多个候选时不猜测其中一个，而是在清单和会话摘要列出候选 ID。没有候选时明确记录 `clientSessionIdStatus=not_captured`。任务会话评论与 Markdown 归档首屏展示执行工具、主模型和客户端会话 ID 状态。
 
 在保有会话历史的本地账号和工作区中，用清单里的 `clientSessionId` 执行 `codex resume <会话ID>` 或 `claude --resume <会话ID>`。其他客户端按其恢复方式操作。成功打开后才标注会话可恢复。普通任务评论写本次工作结论，执行来源集中在归档引用和附件中。
 
@@ -63,13 +63,13 @@ manifest.json
 
 `manifest.json` 记录 `projectId`、`taskId`、`executionId`、结构化 `agent` 上下文、兼容字段 `sourceTool`/`model`、起止时间、记录数量、完整性、缺失项、脱敏标记、生命周期阶段和 transcript 文件的 SHA-256。`agent.models` 中每项可包含模型 ID、`primary`/`participant` 角色、提供方、公开的推理强度及信息来源。若提供生命周期快照，还会记录其摘要哈希；快照中的仓库、commit、PR、验证结果和文档收口记录会进入结构化 transcript。Manifest 不记录自己的 SHA-256，因为文件不能包含自身最终内容的哈希。
 
-`transcript.md` 是面向任务成员的阅读入口：先展示状态、完整性、摘要、结果、生命周期、验证和附件索引；每条原始事件放在 `<details>` 折叠块中。`transcript.json` 保留宿主实际提供的全部脱敏结构化记录，供审计和机器处理。摘要不等于删减原始资料，缺失上下文仍必须在首屏列出。
+`transcript.md` 是面向任务成员的阅读入口，使用中文标题展示任务、执行工具、客户端会话 ID、模型、执行状态、完整性、摘要和结果。生命周期、仓库和验证的结构化内容，以及每条原始事件，都放在 `<details>` 折叠块中。`transcript.json` 保留宿主实际提供的全部脱敏结构化记录，供审计和机器处理。摘要不等于删减原始资料，缺失上下文仍必须在首屏列出。
 
 当宿主环境无法提供隐藏上下文、完整工具结果或附件时，必须使用 `--incomplete --missing "..."`，不能把可见记录宣称为平台底层的完整审计日志。
 
 ## 发布和幂等
 
-`publish` 通过 Project 任务对话的文件上传接口发布三个文件，因此文件会出现在任务附件中，并在任务对话追加一条带有 `[execution:<executionId>]` 标记的归档说明。归档说明展示执行工具与主模型，并把主模型作为 Project `sendtext.model_name` 发送；模型不可得时不发送伪造值。
+`publish` 通过 Project 任务对话的文件上传接口发布三个文件，因此文件会出现在任务附件中，并在任务对话追加一条带有 `[execution:<executionId>]` 标记的归档说明。归档说明以易读清单展示执行工具、客户端会话 ID 或未采集状态、主模型及执行状态。主模型也会作为 Project `sendtext.model_name` 发送；模型不可得时不发送伪造值。
 
 上传文件名固定为：
 

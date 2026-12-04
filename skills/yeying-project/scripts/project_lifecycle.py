@@ -201,6 +201,11 @@ def link_archive(state: dict[str, Any], manifest_path: Path) -> dict[str, Any]:
         "execution_id": manifest.get("executionId"),
         "source_tool": manifest.get("sourceTool"),
         "model": manifest.get("model"),
+        "client_session_id": manifest.get("clientSessionId"),
+        "client_session_id_status": manifest.get("clientSessionIdStatus") or (
+            "captured" if manifest.get("clientSessionId") else "not_captured"
+        ),
+        "client_session_candidates": manifest.get("clientSessionCandidates", []),
         "agent": manifest.get("agent") or build_agent_context(
             source_tool=manifest.get("sourceTool"),
             model=manifest.get("model"),
@@ -319,6 +324,14 @@ def render_record_comment(state: dict[str, Any], record: dict[str, Any]) -> str:
     url = data.get("document_url")
     if isinstance(url, str) and url.startswith(("https://", "http://")):
         sections.append(f"[查看方案文档]({url})")
+    if record["kind"] != "execution_archive":
+        agent = data.get("agent") or state.get("agent") or {}
+        source_tool = agent.get("source_tool") or data.get("source_tool") or state.get("source_tool")
+        model_name = primary_model(agent) or data.get("model") or state.get("model")
+        if source_tool or model_name:
+            tool_label = f"`{source_tool}`" if source_tool else "未提供"
+            model_label = f"`{model_name}`" if model_name else "未提供"
+            sections.append(f"**执行工具** {tool_label} · **模型** {model_label}")
     sections.append(marker)
     return "\n\n".join(sections)
 
@@ -332,9 +345,9 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
     if kind == "solution":
         criteria = data.get("acceptance_criteria", [])
         if isinstance(criteria, list):
-            criteria = "、".join(item for item in criteria if isinstance(item, str))
+            criteria = "\n".join(f"- {item}" for item in criteria if isinstance(item, str))
         result = f"**推荐方案** {summary or data.get('recommendation', '')}"
-        return result + (f"\n\n**验收标准** {criteria}" if isinstance(criteria, str) and criteria else "")
+        return result + (f"\n\n**验收标准**\n\n{criteria}" if isinstance(criteria, str) and criteria else "")
     if kind == "documentation":
         return f"**文档收口** {summary or data.get('status', '')}"
     if kind == "verification":
@@ -343,10 +356,22 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
     if kind == "pull_request":
         return f"**交付** [查看 PR]({data.get('url', '')}) · `{data.get('commit_sha', '')}`" + (f"\n\n{summary}" if summary else "")
     if kind == "execution_archive":
-        model_name = primary_model(data.get("agent")) or data.get("model") or "unknown"
+        model_name = primary_model(data.get("agent")) or data.get("model") or "未采集"
+        session_id = data.get("client_session_id")
+        if session_id:
+            session_label = f"`{session_id}`"
+        elif data.get("client_session_candidates"):
+            session_label = "多个候选值 " + "、".join(
+                f"`{item}`" for item in data["client_session_candidates"]
+            )
+        else:
+            session_label = "未采集"
         return (
-            f"**执行归档**：`{data.get('execution_id', '')}`，完整：`{str(data.get('complete', False)).lower()}`\n\n"
-            f"**执行工具**：`{data.get('source_tool') or 'unknown'}`；**主模型**：`{model_name}`"
+            f"**执行归档** `{data.get('execution_id', '')}`\n\n"
+            f"- 执行工具 `{data.get('source_tool') or '未提供'}`\n"
+            f"- 客户端会话 ID {session_label}\n"
+            f"- 主模型 `{model_name}`\n"
+            f"- 完整采集 `{str(data.get('complete', False)).lower()}`"
         )
     labels = {"decision": "决策", "implementation": "实施进展", "review": "审阅结论"}
     detail = summary or data.get("decision") or data.get("status")
@@ -361,7 +386,7 @@ def publish_record(state: dict[str, Any], record: dict[str, Any], config_path: s
     marker = f"[lifecycle:{state['task_id']}:{record['kind']}:{record['sha256'][:16]}]"
     if marker in text:
         return False
-    agent = record["data"].get("agent") if record["kind"] == "execution_archive" else state.get("agent")
+    agent = record["data"].get("agent") or state.get("agent")
     model_name = primary_model(agent) or record["data"].get("model")
     params = {
         "dialog_id": dialog_id,
@@ -459,8 +484,12 @@ def main() -> int:
             result = {"projectId": args.project_id, "taskId": task_id, "stage": state["stage"], "state": str(state_path)}
         elif args.command == "record":
             state = load_state(args.state)
-            merge_state_agent_context(state, context_from_args(args))
+            current_agent = context_from_args(args, missing_reason="host did not expose the active model")
+            state["agent"] = current_agent
+            state["source_tool"] = current_agent.get("source_tool") or "unknown"
+            state["model"] = primary_model(current_agent)
             payload = load_record(args.file)
+            payload["agent"] = current_agent
             record = add_record(state, args.kind, payload, args.file)
             if args.publish:
                 record["published"] = publish_record(state, record, args.config)
