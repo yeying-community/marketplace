@@ -26,13 +26,17 @@ url = "https://project.example.com"
 access_key = "yyak_..."
 secret_key = "<shown once when created>"
 
+[agent]
+access_key = "yyak_..." # optional restricted Agent execution token
+secret_key = "<shown once when created>"
+
 [tester]
 path = "../tester" # optional; relative to the active product project root
 ```
 
 Configuration priority: command-line `--config` → `YEYING_PROJECT_CONFIG` → the default file. `YEYING_PROJECT_URL`, `YEYING_PROJECT_AK`, and `YEYING_PROJECT_SK` override their corresponding TOML fields. Requires Python 3.9 or later; Python 3.9 and 3.10 also require `tomli`.
 
-Create a token in Project under **Settings → Access Tokens** and select a project you belong to. Grant File Cabinet access only when the workflow needs it. Save both keys in the config file; the Secret Key cannot be viewed again after the creation dialog closes. Protect the file:
+Create a regular token in Project under **Settings → Access Tokens** and select a project you belong to. For local Agent claim/report calls, create a separate token with **Agent Execution** and place it under `[agent]`. This token cannot edit tasks, create runs, change workflow state, post comments, or access the file cabinet. Grant File Cabinet access to the regular token only when the workflow needs it. Save both keys in the config file; the Secret Key cannot be viewed again after the creation dialog closes. Protect the file:
 
 ```bash
 mkdir -p ~/.yeying/skills/project
@@ -59,3 +63,4 @@ python3 scripts/project_api.py projects
 - [Execution archive and recovery](references/execution-archive.md)
 - [File cabinet document sync](references/document-sync.md)
 - [API and authentication](references/api.md)
+- [Local Agent execution API](references/execution-api.md)

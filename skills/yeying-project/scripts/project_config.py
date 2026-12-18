@@ -31,6 +31,8 @@ class Settings:
     base_url: str
     access_key: str
     secret_key: str
+    agent_access_key: str | None
+    agent_secret_key: str | None
     config_path: Path
     source: str
 
@@ -85,9 +87,16 @@ def _read_file(path: Path, required: bool) -> dict[str, object]:
     section = data.get("project", {})
     if not isinstance(section, dict):
         raise ConfigError("[project] must be a TOML table")
-    if section.get("secret_key") and mode & 0o077:
+    agent = data.get("agent", {})
+    if not isinstance(agent, dict):
+        raise ConfigError("[agent] must be a TOML table")
+    if (section.get("secret_key") or agent.get("secret_key")) and mode & 0o077:
         raise ConfigError(f"Project config containing secret_key must be mode 0600 or stricter: {path}")
-    return section
+    return {
+        **section,
+        "agent_access_key": agent.get("access_key", ""),
+        "agent_secret_key": agent.get("secret_key", ""),
+    }
 
 
 def load(explicit_path: str | Path | None = None) -> Settings:
@@ -98,17 +107,23 @@ def load(explicit_path: str | Path | None = None) -> Settings:
     env_url = os.environ.get("YEYING_PROJECT_URL", "").strip()
     env_access_key = os.environ.get("YEYING_PROJECT_AK", "").strip()
     env_secret_key = os.environ.get("YEYING_PROJECT_SK", "").strip()
+    env_agent_access_key = os.environ.get("YEYING_PROJECT_AGENT_AK", "").strip()
+    env_agent_secret_key = os.environ.get("YEYING_PROJECT_AGENT_SK", "").strip()
     file_url = str(section.get("url", "")).strip()
     file_access_key = str(section.get("access_key", "")).strip()
     file_secret_key = str(section.get("secret_key", "")).strip()
     base_url = (env_url or file_url).rstrip("/")
     access_key = env_access_key or file_access_key
     secret_key = env_secret_key or file_secret_key
+    agent_access_key = env_agent_access_key or str(section.get("agent_access_key", "")).strip()
+    agent_secret_key = env_agent_secret_key or str(section.get("agent_secret_key", "")).strip()
+    if bool(agent_access_key) != bool(agent_secret_key):
+        raise ConfigError("Agent 执行配置必须同时提供 access_key 和 secret_key")
     missing = [name for name, value in (("url", base_url), ("access_key", access_key), ("secret_key", secret_key)) if not value]
     if missing:
         raise ConfigError(
             "Project config missing: " + ", ".join(missing)
             + "; use --config, YEYING_PROJECT_CONFIG, or ~/.yeying/skills/project/config.toml"
         )
-    source = "env" if env_url or env_access_key or env_secret_key else "file"
-    return Settings(base_url, access_key, secret_key, path, source)
+    source = "env" if any((env_url, env_access_key, env_secret_key, env_agent_access_key, env_agent_secret_key)) else "file"
+    return Settings(base_url, access_key, secret_key, agent_access_key or None, agent_secret_key or None, path, source)

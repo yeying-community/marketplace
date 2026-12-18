@@ -1,0 +1,278 @@
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import project_api  # noqa: E402
+
+
+class ProjectApiExecutionTest(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            "url": "https://project.example",
+            "access_key": "project-ak",
+            "secret_key": "project-sk",
+            "agent_access_key": "agent-ak",
+            "agent_secret_key": "agent-sk",
+        }
+
+    def test_request_api_uses_agent_profile_and_run_secret_header(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"ret":1,"data":{"ok":true}}'
+
+        with mock.patch.object(project_api.urllib.request, "urlopen", return_value=Response()) as urlopen:
+            result = project_api.request_api(
+                self.config,
+                "POST",
+                "/api/project/execution/report",
+                {"task_id": 12, "run_id": 34, "status": "running", "summary": "working"},
+                profile="agent",
+                extra_headers={"X-YY-Run-Secret": "private-run-key"},
+            )
+
+        request = urlopen.call_args.args[0]
+        self.assertTrue(result["ok"])
+        self.assertEqual(request.get_header("X-yy-ak"), "agent-ak")
+        self.assertEqual(request.get_header("X-yy-run-secret"), "private-run-key")
+        self.assertNotIn("private-run-key", request.data.decode("utf-8"))
+
+    def test_execution_one_loads_task_context_and_bound_discussion(self):
+        calls = []
+
+        def request(_config, method, path, params, **kwargs):
+            calls.append((method, path, params, kwargs))
+            if path == "/api/project/task/one":
+                return {"id": 12, "dialog_id": 56}
+            if path == "/api/dialog/msg/list":
+                return [{"id": 78, "text": "discussion"}]
+            return {"path": path}
+
+        with mock.patch.object(sys, "argv", ["project_api.py", "execution-one", "--task-id", "12"]), \
+                mock.patch.object(project_api, "load_config", return_value=self.config), \
+                mock.patch.object(project_api, "request_api", side_effect=request), \
+                mock.patch("builtins.print"):
+            self.assertEqual(project_api.main(), 0)
+
+        self.assertEqual([call[1] for call in calls], [
+            "/api/project/task/one", "/api/project/task/content", "/api/project/task/flow",
+            "/api/project/task/files", "/api/project/execution/one", "/api/dialog/msg/list",
+        ])
+        self.assertEqual(calls[-1][2], {"dialog_id": 56, "task_id": 12, "take": 50})
+        self.assertTrue(all(call[3]["profile"] == "agent" for call in calls))
+
+    def test_execution_claim_saves_secret_without_printing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            calls = []
+
+            def request(_config, method, path, params, **kwargs):
+                calls.append((method, path, params, kwargs))
+                return {"run": {"id": 34, "status": "running"}, "run_secret": "private-run-key"}
+
+            output = []
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-claim", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--source-tool", "codex", "--model", "gpt-test",
+                "--session-id", "thread-1",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=request), \
+                    mock.patch("builtins.print", side_effect=lambda value: output.append(value)):
+                self.assertEqual(project_api.main(), 0)
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["run_secret"], "private-run-key")
+            self.assertTrue(saved["claim_request_id"])
+            self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+            self.assertNotIn("private-run-key", "\n".join(output))
+            self.assertEqual(calls[0][3]["profile"], "agent")
+            self.assertEqual(calls[0][2]["claim_id"], saved["claim_request_id"])
+            self.assertEqual(calls[0][2]["identity"]["session_id"], "thread-1")
+
+    def test_execution_claim_retries_with_persisted_request_id_after_lost_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            calls = []
+            attempts = 0
+
+            def request(_config, _method, _path, params, **_kwargs):
+                nonlocal attempts
+                calls.append(params)
+                attempts += 1
+                if attempts == 1:
+                    raise project_api.ProjectApiError("simulated response loss")
+                return {"run": {"id": 34, "status": "running"}, "run_secret": "recoverable-run-key"}
+
+            for expected_result in (1, 0):
+                with mock.patch.object(sys, "argv", [
+                    "project_api.py", "execution-claim", "--task-id", "12", "--run-id", "34",
+                    "--state", str(state_path), "--source-tool", "codex", "--model", "gpt-test",
+                    "--session-id", "thread-1",
+                ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                        mock.patch.object(project_api, "request_api", side_effect=request), \
+                        mock.patch("builtins.print"):
+                    self.assertEqual(project_api.main(), expected_result)
+
+            self.assertEqual(calls[0]["claim_id"], calls[1]["claim_id"])
+            self.assertEqual(calls[0]["identity"], calls[1]["identity"])
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["run_secret"], "recoverable-run-key")
+
+    def test_execution_request_uses_project_profile_and_server_revision(self):
+        calls = []
+
+        def request(_config, method, path, params, **kwargs):
+            calls.append((method, path, params, kwargs))
+            return {"id": 34, "task_revision": 4}
+
+        with mock.patch.object(sys, "argv", [
+            "project_api.py", "execution-request", "--task-id", "12", "--revision", "4",
+        ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                mock.patch.object(project_api, "request_api", side_effect=request), \
+                mock.patch("builtins.print"):
+            self.assertEqual(project_api.main(), 0)
+
+        self.assertEqual(calls[0][0:3], (
+            "POST", "/api/project/execution/request", {"task_id": 12, "revision": 4},
+        ))
+        self.assertEqual(calls[0][3], {})
+
+    def test_execution_report_keeps_secret_out_of_payload_and_clears_terminal_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 12,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+            })
+            calls = []
+
+            def request(_config, method, path, params, **kwargs):
+                calls.append((method, path, params, kwargs))
+                return {"id": 34, "status": "succeeded"}
+
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "succeeded", "--summary", "验证完成",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=request), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 0)
+
+            _, _, payload, options = calls[0]
+            self.assertEqual(options["profile"], "agent")
+            self.assertEqual(options["extra_headers"]["X-YY-Run-Secret"], "private-run-key")
+            self.assertNotIn("private-run-key", json.dumps(payload))
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIsNone(saved["run_secret"])
+            self.assertEqual(saved["last_report"]["status"], "succeeded")
+
+    def test_execution_report_reuses_key_for_retry_and_new_key_for_later_identical_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 12,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+            })
+            calls = []
+            attempts = 0
+
+            def request(_config, _method, _path, params, **_kwargs):
+                nonlocal attempts
+                calls.append(params)
+                attempts += 1
+                if attempts == 1:
+                    raise project_api.ProjectApiError("simulated network interruption")
+                return {"id": 34, "status": "running"}
+
+            for expected_result in (1, 0, 0):
+                with mock.patch.object(sys, "argv", [
+                    "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                    "--state", str(state_path), "--status", "running", "--summary", "继续验证",
+                ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                        mock.patch.object(project_api, "request_api", side_effect=request), \
+                        mock.patch("builtins.print"):
+                    self.assertEqual(project_api.main(), expected_result)
+
+            self.assertEqual(calls[0]["event_key"], calls[1]["event_key"])
+            self.assertNotEqual(calls[1]["event_key"], calls[2]["event_key"])
+            self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+
+    def test_execution_target_and_sync_use_project_profile(self):
+        calls = []
+
+        def request(_config, method, path, params, **kwargs):
+            calls.append((method, path, params, kwargs))
+            return {"ok": True}
+
+        commands = [
+            ["project_api.py", "execution-target", "--task-id", "12", "--revision", "4",
+             "--head-sha", "abc123", "--pull-number", "78"],
+            ["project_api.py", "execution-sync", "--task-id", "12"],
+        ]
+        for argv in commands:
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=request), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 0)
+
+        self.assertEqual(calls, [
+            ("POST", "/api/project/execution/target", {
+                "task_id": 12, "revision": 4, "head_sha": "abc123", "pull_number": 78,
+            }, {}),
+            ("POST", "/api/project/execution/sync", {"task_id": 12}, {}),
+        ])
+
+    def test_execution_report_rejects_mismatched_state_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 99,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+            })
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "running", "--summary", "继续",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api") as request, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 1)
+            request.assert_not_called()
+
+    def test_execution_token_profile_requires_both_credentials(self):
+        with self.assertRaisesRegex(project_api.ProjectApiError, "缺少 Agent 执行令牌配置"):
+            project_api.request_api({"url": "https://project.example", "access_key": "ak", "secret_key": "sk"},
+                                    "GET", "/api/project/execution/one", {"task_id": 12}, profile="agent")
+
+    def test_extra_headers_cannot_override_signature_headers(self):
+        with self.assertRaisesRegex(project_api.ProjectApiError, "不能覆盖签名或认证字段"):
+            project_api.request_api(
+                self.config, "GET", "/api/project/execution/one", {"task_id": 12},
+                profile="agent", extra_headers={"x-yy-signature": "forged"},
+            )
+
+    def test_execution_state_rejects_broad_file_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            state_path.write_text(json.dumps({"task_id": 12, "run_id": 34, "run_secret": "private-run-key"}), encoding="utf-8")
+            state_path.chmod(0o644)
+            with self.assertRaisesRegex(project_api.ProjectApiError, "必须限制为当前用户读取"):
+                project_api.read_execution_state(state_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

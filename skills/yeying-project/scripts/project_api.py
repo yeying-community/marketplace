@@ -8,16 +8,26 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
+import stat
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
-from project_agent_context import ENV_MODEL, build_agent_context, primary_model
+from project_agent_context import (
+    ENV_MODEL,
+    add_agent_arguments,
+    build_agent_context,
+    context_from_args,
+    primary_model,
+)
 from project_config import ConfigError, load as load_project_config
 
 
@@ -103,6 +113,8 @@ def load_config(explicit_path: str | Path | None = None) -> dict[str, str]:
         "url": settings.base_url,
         "access_key": settings.access_key,
         "secret_key": settings.secret_key,
+        "agent_access_key": settings.agent_access_key or "",
+        "agent_secret_key": settings.agent_secret_key or "",
     }
 
 
@@ -126,7 +138,11 @@ def request_api(
     params: dict[str, Any] | None = None,
     *,
     raw: bool = False,
+    profile: str = "project",
+    extra_headers: dict[str, str] | None = None,
 ) -> Any:
+    if profile not in {"project", "agent"}:
+        raise ProjectApiError("Project API 凭据配置类型无效")
     method = method.upper()
     params = params or {}
     query = canonical_query(params) if method == "GET" else ""
@@ -138,7 +154,13 @@ def request_api(
     canonical = "\n".join(
         [method, path, query, hashlib.sha256(body).hexdigest(), timestamp, nonce]
     )
-    derived_key = hashlib.sha256(config["secret_key"].encode("utf-8")).hexdigest().encode("ascii")
+    access_key = config.get("agent_access_key", "") if profile == "agent" else config.get("access_key", "")
+    secret_key = config.get("agent_secret_key", "") if profile == "agent" else config.get("secret_key", "")
+    if not access_key or not secret_key:
+        if profile == "agent":
+            raise ProjectApiError("缺少 Agent 执行令牌配置，请设置 [agent].access_key 和 [agent].secret_key")
+        raise ProjectApiError("缺少 Project 令牌配置，请设置 [project].access_key 和 [project].secret_key")
+    derived_key = hashlib.sha256(secret_key.encode("utf-8")).hexdigest().encode("ascii")
     signature = hmac.new(derived_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
     url = f"{config['url']}{path}"
     if query:
@@ -146,12 +168,16 @@ def request_api(
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "X-YY-AK": config["access_key"],
+        "X-YY-AK": access_key,
         "X-YY-Timestamp": timestamp,
         "X-YY-Nonce": nonce,
         "X-YY-Signature": signature,
         "User-Agent": "yeying-project/1.0",
     }
+    reserved_headers = {"accept", "content-type", "x-yy-ak", "x-yy-timestamp", "x-yy-nonce", "x-yy-signature"}
+    if any(name.lower() in reserved_headers for name in (extra_headers or {})):
+        raise ProjectApiError("额外请求头不能覆盖签名或认证字段")
+    headers.update(extra_headers or {})
     request = urllib.request.Request(url, data=body if method != "GET" else None, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -307,6 +333,37 @@ def build_parser() -> argparse.ArgumentParser:
     completed.add_argument("--not-completed", action="store_false", dest="completed")
     status.set_defaults(completed=None)
 
+    execution_one = subparsers.add_parser("execution-one", help="以 Agent 执行令牌读取任务与执行上下文")
+    execution_one.add_argument("--task-id", type=int, required=True)
+
+    execution_request = subparsers.add_parser("execution-request", help="为任务建立限时 Agent 执行请求")
+    execution_request.add_argument("--task-id", type=int, required=True)
+    execution_request.add_argument("--revision", type=int, required=True)
+
+    execution_claim = subparsers.add_parser("execution-claim", help="以受限 Agent 令牌领取执行请求")
+    execution_claim.add_argument("--task-id", type=int, required=True)
+    execution_claim.add_argument("--run-id", type=int, required=True)
+    execution_claim.add_argument("--state", type=Path, help="运行密钥状态文件，默认 .project/run-<run-id>.json")
+    execution_claim.add_argument("--session-id", help="客户端公开的原生会话 ID")
+    execution_claim.add_argument("--archive-url", help="已发布的脱敏执行归档链接")
+    add_agent_arguments(execution_claim, include_source_tool=True, source_tool_required=True)
+
+    execution_report = subparsers.add_parser("execution-report", help="回报 Agent 运行状态")
+    execution_report.add_argument("--task-id", type=int, required=True)
+    execution_report.add_argument("--run-id", type=int, required=True)
+    execution_report.add_argument("--status", choices=("running", "waiting", "succeeded", "failed"), required=True)
+    execution_report.add_argument("--summary", required=True)
+    execution_report.add_argument("--state", type=Path, help="默认使用 .project/run-<run-id>.json")
+
+    execution_target = subparsers.add_parser("execution-target", help="关联任务的目标提交和 PR")
+    execution_target.add_argument("--task-id", type=int, required=True)
+    execution_target.add_argument("--revision", type=int, required=True)
+    execution_target.add_argument("--head-sha", required=True)
+    execution_target.add_argument("--pull-number", type=int, required=True)
+
+    execution_sync = subparsers.add_parser("execution-sync", help="请求重新核验任务的 GitHub 证据")
+    execution_sync.add_argument("--task-id", type=int, required=True)
+
     file_info = subparsers.add_parser("file-info", help="获取文件下载信息")
     file_info.add_argument("--file-id", type=int, required=True)
 
@@ -363,6 +420,44 @@ def build_parser() -> argparse.ArgumentParser:
     file_move.add_argument("--pid", type=int, required=True, help="目标父文件夹ID")
 
     return parser
+
+
+def execution_state_path(run_id: int, explicit: Path | None = None) -> Path:
+    return explicit or (Path.cwd() / ".project" / f"run-{run_id}.json")
+
+
+def write_execution_state(path: Path, state: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ProjectApiError("运行密钥状态文件不能是符号链接")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            os.chmod(temporary_path, 0o600)
+            json.dump(state, temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+        os.replace(temporary_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def read_execution_state(path: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ProjectApiError("运行密钥状态文件不能是符号链接")
+    try:
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise ProjectApiError("运行密钥状态文件必须限制为当前用户读取")
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except ProjectApiError:
+        raise
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProjectApiError(f"无法读取运行状态文件 {path}: {exc}") from exc
+    if not isinstance(state, dict):
+        raise ProjectApiError("运行状态文件格式无效")
+    return state
 
 
 def main() -> int:
@@ -455,6 +550,104 @@ def main() -> int:
             if len(params) == 1:
                 raise ProjectApiError("status 需要 --flow-item-id、--completed 或 --not-completed")
             data = request_api(config, "POST", "/api/project/task/update", params)
+        elif args.command == "execution-one":
+            task = request_api(config, "GET", "/api/project/task/one", {"task_id": args.task_id}, profile="agent")
+            content = request_api(config, "GET", "/api/project/task/content", {"task_id": args.task_id}, profile="agent")
+            flow = request_api(config, "GET", "/api/project/task/flow", {"task_id": args.task_id}, profile="agent")
+            files = request_api(config, "GET", "/api/project/task/files", {"task_id": args.task_id}, profile="agent")
+            execution = request_api(config, "GET", "/api/project/execution/one", {"task_id": args.task_id}, profile="agent")
+            messages = []
+            dialog_id = int(task.get("dialog_id") or 0) if isinstance(task, dict) else 0
+            if dialog_id > 0:
+                messages = request_api(config, "GET", "/api/dialog/msg/list", {
+                    "dialog_id": dialog_id, "task_id": args.task_id, "take": 50,
+                }, profile="agent")
+            data = {"task": task, "content": content, "flow": flow, "files": files,
+                    "messages": messages, "execution": execution}
+        elif args.command == "execution-request":
+            data = request_api(config, "POST", "/api/project/execution/request", {
+                "task_id": args.task_id, "revision": args.revision,
+            })
+        elif args.command == "execution-claim":
+            state_path = execution_state_path(args.run_id, args.state)
+            if state_path.is_symlink():
+                raise ProjectApiError("运行密钥状态文件不能是符号链接")
+            if state_path.exists():
+                state = read_execution_state(state_path)
+                if int(state.get("task_id", 0)) != args.task_id or int(state.get("run_id", 0)) != args.run_id:
+                    raise ProjectApiError("运行状态文件与指定任务或运行 ID 不匹配")
+                claim_id = state.get("claim_request_id")
+                identity = state.get("identity")
+                if not isinstance(claim_id, str) or not claim_id or not isinstance(identity, dict):
+                    raise ProjectApiError("运行状态文件缺少领取恢复信息，不能安全重试")
+            else:
+                context = context_from_args(args, missing_reason="执行客户端未提供可核实的模型标识")
+                identity = {
+                    "client": context.get("source_tool") or "unknown",
+                    "model": primary_model(context),
+                    "session_id": args.session_id,
+                    "archive_url": args.archive_url,
+                    "model_missing_reason": context.get("model_missing_reason"),
+                }
+                identity = {key: value for key, value in identity.items() if value is not None}
+                claim_id = uuid.uuid4().hex
+                state = {
+                    "task_id": args.task_id,
+                    "run_id": args.run_id,
+                    "claim_request_id": claim_id,
+                    "identity": identity,
+                    "claim_started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                }
+                # Persist the idempotency key before the server claims the run.
+                write_execution_state(state_path, state)
+            result = request_api(config, "POST", "/api/project/execution/claim", {
+                "task_id": args.task_id, "run_id": args.run_id, "identity": identity, "claim_id": claim_id,
+            }, profile="agent")
+            if not isinstance(result, dict) or not isinstance(result.get("run"), dict) or not result.get("run_secret"):
+                raise ProjectApiError("Project 未返回有效的运行密钥")
+            state["run_secret"] = result["run_secret"]
+            state["claimed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            write_execution_state(state_path, state)
+            data = {"run": result["run"], "state_file": str(state_path), "secret_saved": True}
+        elif args.command == "execution-report":
+            state_path = execution_state_path(args.run_id, args.state)
+            state = read_execution_state(state_path)
+            if int(state.get("task_id", 0)) != args.task_id or int(state.get("run_id", 0)) != args.run_id:
+                raise ProjectApiError("运行状态文件与指定任务或运行 ID 不匹配")
+            secret = state.get("run_secret")
+            if not isinstance(secret, str) or not secret:
+                raise ProjectApiError("运行密钥已清除，不能继续回报")
+            pending_report = state.get("pending_report")
+            if (isinstance(pending_report, dict)
+                    and pending_report.get("status") == args.status
+                    and pending_report.get("summary") == args.summary
+                    and isinstance(pending_report.get("event_key"), str)):
+                event_key = pending_report["event_key"]
+            else:
+                event_key = f"skill:{args.run_id}:{uuid.uuid4().hex}"
+                state["pending_report"] = {
+                    "status": args.status,
+                    "summary": args.summary,
+                    "event_key": event_key,
+                }
+                write_execution_state(state_path, state)
+            data = request_api(config, "POST", "/api/project/execution/report", {
+                "task_id": args.task_id, "run_id": args.run_id, "status": args.status,
+                "summary": args.summary, "event_key": event_key,
+            }, profile="agent", extra_headers={"X-YY-Run-Secret": secret})
+            state["last_report"] = {"status": args.status, "summary": args.summary}
+            state.pop("pending_report", None)
+            if args.status in {"succeeded", "failed"}:
+                state["run_secret"] = None
+                state["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            write_execution_state(state_path, state)
+        elif args.command == "execution-target":
+            data = request_api(config, "POST", "/api/project/execution/target", {
+                "task_id": args.task_id, "revision": args.revision,
+                "head_sha": args.head_sha, "pull_number": args.pull_number,
+            })
+        elif args.command == "execution-sync":
+            data = request_api(config, "POST", "/api/project/execution/sync", {"task_id": args.task_id})
         elif args.command == "file-info":
             data = request_api(config, "GET", "/api/project/task/filedetail", {"file_id": args.file_id})
         elif args.command == "download":

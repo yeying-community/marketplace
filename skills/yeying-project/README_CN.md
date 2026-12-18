@@ -26,13 +26,17 @@ url = "https://project.example.com"
 access_key = "yyak_..."
 secret_key = "<创建时显示一次>"
 
+[agent]
+access_key = "yyak_..." # 可选的 Agent 执行令牌
+secret_key = "<创建时显示一次>"
+
 [tester]
 path = "../tester" # 可选；相对当前产品项目根目录
 ```
 
 配置选择优先级：命令行 `--config` → `YEYING_PROJECT_CONFIG` → 默认配置文件。`YEYING_PROJECT_URL`、`YEYING_PROJECT_AK` 和 `YEYING_PROJECT_SK` 可分别覆盖 TOML 对应字段。依赖：Python 3.9 或更高版本；Python 3.9/3.10 还需要 `tomli`。
 
-在 Project 的“设置 → 访问令牌”创建令牌，并选择你已加入的项目。只有需要管理文件柜时才授予文件柜权限。将 Access Key 和 Secret Key 保存到配置文件；Secret Key 关闭创建窗口后无法再次查看。保护凭证文件：
+在 Project 的“设置 → 访问令牌”创建常规令牌，并选择你已加入的项目。需要本地 Agent 领取和回报执行时，另建一个勾选“Agent 执行”的令牌并放入 `[agent]`。该令牌不能编辑任务、创建运行、变更状态、评论或访问文件柜。只有需要管理文件柜时才授予常规令牌文件柜权限。将 Access Key 和 Secret Key 保存到配置文件；Secret Key 关闭创建窗口后无法再次查看。保护凭证文件：
 
 ```bash
 mkdir -p ~/.yeying/skills/project
@@ -59,3 +63,4 @@ python3 scripts/project_api.py projects
 - [执行归档与恢复](references/execution-archive.md)
 - [文件柜文档同步](references/document-sync.md)
 - [API 与认证](references/api.md)
+- [本地 Agent 执行接口](references/execution-api.md)

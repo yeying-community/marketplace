@@ -36,6 +36,36 @@ class ProjectConfigTest(unittest.TestCase):
             settings = load(path)
             self.assertEqual(settings.base_url, "http://localhost:8080")
 
+    def test_toml_config_loads_restricted_agent_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text(
+                '[project]\nurl = "http://localhost:8080"\naccess_key = "project-ak"\nsecret_key = "project-sk"\n'
+                '[agent]\naccess_key = "agent-ak"\nsecret_key = "agent-sk"\n',
+                encoding="utf-8",
+            )
+            path.chmod(0o600)
+            settings = load(path)
+            self.assertEqual(settings.access_key, "project-ak")
+            self.assertEqual(settings.agent_access_key, "agent-ak")
+            self.assertEqual(settings.agent_secret_key, "agent-sk")
+
+    def test_agent_secret_requires_private_config_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('[project]\nurl = "http://localhost:8080"\naccess_key = "ak"\nsecret_key = "sk"\n[agent]\nsecret_key = "agent-sk"\n', encoding="utf-8")
+            path.chmod(0o644)
+            with self.assertRaises(ConfigError):
+                load(path)
+
+    def test_agent_profile_requires_both_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('[project]\nurl = "http://localhost:8080"\naccess_key = "ak"\nsecret_key = "sk"\n[agent]\naccess_key = "agent-ak"\n', encoding="utf-8")
+            path.chmod(0o600)
+            with self.assertRaisesRegex(ConfigError, "必须同时提供"):
+                load(path)
+
     def test_environment_overrides_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.toml"
