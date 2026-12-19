@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "classification", "summary", "root_cause", "evidence", "coverage_findings", "proposed_changes", "limitations"],
+  "properties": {
+    "status": {"enum": ["analyzed", "changed", "no_change", "blocked"]},
+    "classification": {"enum": ["product", "test", "environment", "coverage", "unresolved"]},
+    "summary": {"type": "string"},
+    "root_cause": {"type": "string"},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "coverage_findings": {"type": "array", "items": {"type": "string"}},
+    "proposed_changes": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  }
+}

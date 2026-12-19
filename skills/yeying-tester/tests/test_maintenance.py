@@ -1,0 +1,447 @@
+import copy
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import maintenance
+from maintenance import Busy, check_e2e_result, inspect_changes, load_config, lock_file, private_json, read_private, validate_result
+from maintenance_sandbox import AgentFailure, ProcessFailure, agent_failure, prepare_agent_home, run_logged, sandbox_command
+
+
+def result(**updates):
+    return {"status": "analyzed", "classification": "test", "summary": "A source-backed finding",
+            "root_cause": "A stale assertion", "evidence": ["case N-API-001, run R, source.ts:1"],
+            "coverage_findings": [], "proposed_changes": ["Correct the contract assertion"], "limitations": [], **updates}
+
+
+def executed_case(**updates):
+    return {"id": "unique-case", "project": "node", "file": "products/node/tests/api.spec.ts", "case_ids": ["N-API-001"],
+            "expected_status": "passed", "outcome": "expected", "attempts": [{"retry": 0, "status": "passed"}], **updates}
+
+
+class TemporaryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+
+class ConfigurationTests(TemporaryTests):
+    def setUp(self):
+        super().setUp()
+        private_json(self.root / "tester.json", {"url": "https://tester.example.test", "token": "fixture-token-value"})
+        self.config_file = self.root / "maintenance.json"
+        self.config = {"schema_version": 1, "tester_config": "tester.json", "state_dir": "state",
+                       "source_repositories": {"tester": "sources/tester", "node": "sources/node"},
+                       "projects": {"node": {"repositories": ["tester", "node"], "checks": []}}}
+
+    def load(self):
+        private_json(self.config_file, self.config)
+        return load_config(self.config_file)
+
+    def test_defaults_are_analysis_and_publication_is_not_enabled(self):
+        config = self.load()
+        self.assertEqual(config["mode"], "analyze")
+        self.assertFalse(config["delivery"].get("enabled", False))
+        self.assertEqual(config["state_dir"], str(self.root / "state"))
+        self.assertEqual(config["limits"]["failure_projects_per_run"], 1)
+
+    def test_unknown_or_removed_fields_fail_visibly(self):
+        self.config["cron"] = "* * * * *"
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_secret_file_permissions_are_checked(self):
+        (self.root / "tester.json").chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_configuration_symlink_is_not_followed(self):
+        private_json(self.root / "actual.json", self.config)
+        self.config_file.symlink_to(self.root / "actual.json")
+        with self.assertRaises(ValueError):
+            load_config(self.config_file)
+
+    def test_explicit_connection_does_not_use_ambient_token(self):
+        with patch.dict(os.environ, {"YEYING_TESTER_URL": "https://wrong.example.test", "YEYING_TESTER_TOKEN": "wrong-token"}):
+            config = self.load()
+            self.assertEqual(maintenance.tester.connection_settings(config["tester_config"])[0], "https://tester.example.test")
+
+    def test_e2e_verification_artifact_stays_outside_source(self):
+        self.config["projects"]["node"]["checks"] = [{"repository": "tester", "argv": ["python3", "verify.py"],
+                                                       "kind": "e2e", "result_file": "../escape.json"}]
+        with self.assertRaises(ValueError):
+            self.load()
+        self.config["projects"]["node"]["checks"][0]["result_file"] = "output/node-execution.json"
+        self.assertEqual(self.load()["projects"]["node"]["checks"][0]["kind"], "e2e")
+
+    def test_repair_requires_a_fork_and_rejects_shell_command_strings(self):
+        self.config["mode"] = "repair"
+        with self.assertRaises(ValueError):
+            self.load()
+        self.config["fork_owner"] = "community-contributor"
+        self.config["projects"]["node"]["checks"] = [{"repository": "tester", "argv": "python3 verify.py", "kind": "unit"}]
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_invalid_provider_urls_and_unbounded_limits_are_rejected(self):
+        self.config["agent"] = {"provider_url": "http://user:secret@example.test/v1"}
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_dependencies_are_read_only_by_default(self):
+        self.config["source_repositories"]["router"] = "sources/router"
+        self.config["projects"]["node"]["repositories"].append("router")
+        self.assertEqual(self.load()["projects"]["node"]["writable_repositories"], ["node", "tester"])
+
+    def test_all_configured_paths_resolve_against_the_private_configuration(self):
+        self.config["published_report_root"] = "reports"
+        self.config["test_lock_file"] = "test.lock"
+        value = self.load()
+        self.assertEqual(value["published_report_root"], str(self.root / "reports"))
+        self.assertEqual(value["test_lock_file"], str(self.root / "test.lock"))
+        self.config["agent"] = {}
+        self.config["limits"] = {"cycle_seconds": 86400}
+        with self.assertRaises(ValueError):
+            self.load()
+
+
+class FilesystemTests(TemporaryTests):
+    def test_state_writes_are_private_and_atomic(self):
+        target = self.root / "state.json"
+        private_json(target, {"value": 1})
+        private_json(target, {"value": 2})
+        self.assertEqual(read_private(target), {"value": 2})
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.root.glob(".maintenance-*")), [])
+
+    def test_lock_prevents_overlapping_invocations(self):
+        target = self.root / "lock"
+        with lock_file(target):
+            with self.assertRaises(Busy):
+                with lock_file(target):
+                    self.fail("Acquired an already-held lock")
+        with lock_file(target):
+            pass
+
+    def test_lock_does_not_follow_symlinks(self):
+        original = self.root / "original"
+        original.write_text("keep")
+        target = self.root / "lock"
+        target.symlink_to(original)
+        with self.assertRaises(OSError):
+            with lock_file(target):
+                pass
+        self.assertEqual(original.read_text(), "keep")
+
+    def test_agent_home_contains_only_a_temporary_model_credential_and_minimal_config(self):
+        auth = self.root / "auth.json"
+        private_json(auth, {"OPENAI_API_KEY": "opaque-fixture-key-value"})
+        home = self.root / "agent-home"
+        prepare_agent_home({"auth_file": str(auth), "model": "configured-model", "provider_url": "https://model.example.test/v1"}, home)
+        self.assertEqual(set(path.name for path in home.iterdir()), {"auth.json", "config.toml"})
+        self.assertNotIn("opaque-fixture-key-value", (home / "config.toml").read_text())
+        self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
+
+    def test_sandbox_excludes_host_home_and_deployment(self):
+        workspace, home, command_root = self.root / "workspace", self.root / "home", self.root / "codex"
+        for path in (workspace, home, command_root):
+            path.mkdir()
+        with patch("maintenance_sandbox.shutil.which", return_value="/usr/bin/bwrap"):
+            command = sandbox_command({"command_root": str(command_root)}, workspace, home, ["tester"], ["python3", "test.py"], writable=True)
+        self.assertIn("--unshare-all", command)
+        self.assertIn("--clearenv", command)
+        self.assertNotIn("/root", command)
+        self.assertNotIn("/opt/deploy/tester", command)
+        self.assertNotIn("/var/run/docker.sock", command)
+        self.assertIn("/workspace/repositories/tester/.git", command)
+
+
+class ResultTests(TemporaryTests):
+    def test_result_contract_is_validated_independently_of_the_model(self):
+        self.assertEqual(validate_result(result())["classification"], "test")
+        for value in ([], {"status": "changed"}, result(status="invented"), result(evidence="not-an-array"), result(status="changed", evidence=[])):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    validate_result(value)
+
+    def write_e2e(self, **updates):
+        path = self.root / "execution.json"
+        value = {"status": "passed", "cases": [executed_case()], **updates}
+        path.write_text(json.dumps(value))
+        return path
+
+    def test_e2e_result_needs_fresh_executed_expected_cases(self):
+        path = self.write_e2e()
+        self.assertEqual(check_e2e_result(path, "node", time.time() - 10)["passed"], 1)
+        for outcome in ("skipped", "flaky", "expected-failure", "unexpected", "not-run"):
+            path = self.write_e2e(cases=[executed_case(outcome=outcome)])
+            with self.assertRaises(ValueError):
+                check_e2e_result(path, "node", time.time() - 10)
+
+    def test_e2e_result_cannot_use_stale_empty_or_other_project_output(self):
+        path = self.write_e2e()
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() + 10)
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "wallet", time.time() - 10)
+        path = self.write_e2e(cases=[])
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() - 10)
+
+    def test_e2e_cannot_pass_by_removing_a_previously_observed_case(self):
+        path = self.write_e2e(cases=[executed_case(case_ids=["N-API-002"])])
+        baseline = {"cases": [{"case_ids": ["N-API-001"]}]}
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() - 10, baseline)
+
+    def test_e2e_artifact_must_stay_beneath_private_output_even_through_symlink(self):
+        output = self.root / "output"
+        output.mkdir()
+        outside = self.root / "outside"
+        outside.write_text(json.dumps({"status": "passed", "cases": [executed_case()]}))
+        (output / "nested").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            check_e2e_result(output / "nested/outside", "node", time.time() - 10, output_root=output)
+        with self.assertRaises(ValueError):
+            check_e2e_result(outside, "node", time.time() - 10, output_root=output)
+
+    def test_e2e_artifact_rejects_symlinked_output_root(self):
+        actual = self.root / "actual-output"
+        actual.mkdir()
+        output = self.root / "output"
+        output.symlink_to(actual, target_is_directory=True)
+        path = actual / "node.json"
+        path.write_text(json.dumps({"status": "passed", "cases": [executed_case()]}))
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() - 10, output_root=output)
+
+    def test_malformed_e2e_data_is_rejected_as_invalid_evidence(self):
+        for invalid in ([], {"cases": "not-an-array"}, {"cases": ["not-a-case"]}):
+            path = self.root / "malformed.json"
+            path.write_text(json.dumps(invalid))
+            with self.assertRaises(ValueError):
+                check_e2e_result(path, "node", time.time() - 10)
+
+    def test_passing_label_without_an_execution_attempt_is_rejected(self):
+        for fields in ({"attempts": []}, {"attempts": [{"status": "skipped", "retry": 0}]},
+                       {"attempts": [{"status": "passed", "retry": 1}]}, {"file": "../private.spec.ts"},
+                       {"expected_status": None}, {"id": ""}):
+            path = self.write_e2e(cases=[executed_case(**fields)])
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                check_e2e_result(path, "node", time.time() - 10)
+
+    def test_duplicates_cannot_replace_a_missing_source_scenario(self):
+        path = self.write_e2e(cases=[executed_case(), executed_case(id="unique-case")])
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() - 10)
+        path = self.write_e2e(cases=[executed_case(), executed_case(id="another-case")])
+        baseline = {"cases": [executed_case(file="products/node/tests/other.spec.ts")]}
+        with self.assertRaises(ValueError):
+            check_e2e_result(path, "node", time.time() - 10, baseline)
+
+    def test_verification_must_cover_product_dependencies_and_shared_runner_edits(self):
+        config = {"projects": {"node": {}, "router": {}, "wallet": {}}}
+        task = {"project": "router"}
+        self.assertEqual(maintenance.affected_projects(config, task, {"node": ["src/server.ts"]}), {"router", "node"})
+        self.assertEqual(maintenance.affected_projects(config, task, {"tester": ["shared/helpers.ts"]}), {"node", "router", "wallet"})
+        self.assertEqual(maintenance.affected_projects(config, task, {"tester": ["products/router/tests/api.spec.ts"]}), {"router"})
+
+    def test_verification_collects_checks_from_every_affected_project(self):
+        config = {"projects": {
+            "node": {"checks": [{"repository": "tester", "argv": ["node", "node.json"], "kind": "e2e"}]},
+            "router": {"checks": [{"repository": "tester", "argv": ["node", "router.json"], "kind": "e2e"}]},
+        }}
+        required = maintenance.affected_projects(config, {"project": "router"}, {"node": ["src/server.ts"]})
+        checks = []
+        for project in sorted(required):
+            for check in config["projects"][project]["checks"]:
+                value = dict(check)
+                value.setdefault("project", project)
+                checks.append(value)
+        self.assertEqual({check["project"] for check in checks}, {"node", "router"})
+
+    def test_existing_pr_description_is_preserved_and_new_findings_are_appended_once(self):
+        task = {"project": "node", "fingerprint": "fixture-fingerprint"}
+        existing = {"title": "previous work", "body": "## Earlier Router repair\nKeep the original evidence.\n"}
+        title, body = maintenance.publication_text(task, result(), [], existing, pending=True)
+        self.assertIn(existing["body"].strip(), body)
+        self.assertIn("A stale assertion", body)
+        self.assertEqual(title, "test: maintain E2E regressions and user-journey coverage")
+        self.assertEqual(maintenance.publication_text(task, result(), [], {"body": body})[1], body)
+
+
+class PatchTests(TemporaryTests):
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.root / "workspace"
+        self.repo = self.workspace / "repositories/tester"
+        self.repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "--initial-branch=main", str(self.repo)], check=True)
+        self.spec = self.repo / "products/node/tests/api.spec.ts"
+        self.spec.parent.mkdir(parents=True)
+        self.spec.write_text("test('N-API-001', async () => { expect(true).toBe(true) })\n")
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "baseline")
+        self.commits = {"tester": {"head": self.git("rev-parse", "HEAD")}}
+        self.config = {"limits": dict(maintenance.DEFAULT_LIMITS)}
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.repo), *args], text=True).strip()
+
+    def inspect(self):
+        return inspect_changes(self.config, self.workspace, self.commits)
+
+    def test_legitimate_source_and_case_documentation_are_detected(self):
+        self.spec.write_text(self.spec.read_text() + "// independent read verifies persisted user state\n")
+        doc = self.repo / "docs/test-cases/node.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text("# N-API-001 coverage\n")
+        self.assertEqual(self.inspect()["tester"], ["docs/test-cases/node.md", "products/node/tests/api.spec.ts"])
+
+    def test_skip_expected_failure_exclusive_and_core_mock_are_rejected(self):
+        for addition in ("test.skip(true)", "test.fail()", "test.only('x')", "route.fulfill({})", "page.waitForTimeout(1000)"):
+            self.spec.write_text("test('N-API-001', async () => { expect(true).toBe(true) })\n" + addition)
+            with self.subTest(addition=addition):
+                with self.assertRaises(ValueError):
+                    self.inspect()
+
+    def test_runtime_credentials_and_control_paths_cannot_be_published(self):
+        for name in (".env.local", "config.yaml", ".github/workflows/ci.yml"):
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("private runtime value")
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    self.inspect()
+            target.unlink()
+
+    def test_new_credential_shapes_and_symlinks_are_rejected(self):
+        target = self.repo / "new.ts"
+        target.write_text("const token = '" + "sk-" + "x" * 32 + "'")
+        with self.assertRaises(ValueError):
+            self.inspect()
+        target.unlink()
+        target.symlink_to(self.spec)
+        with self.assertRaises(ValueError):
+            self.inspect()
+
+    def test_existing_fixture_key_does_not_block_unrelated_assertion_correction(self):
+        self.spec.write_text(self.spec.read_text() + "const publicFixtureKey = '0x" + "1" * 64 + "'\n")
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.commits["tester"]["head"] = self.git("rev-parse", "HEAD")
+        self.spec.write_text(self.spec.read_text() + "// verify final persisted user state\n")
+        self.assertIn("tester", self.inspect())
+
+    def test_test_file_deletion_and_oversized_patch_are_rejected(self):
+        original = self.spec.read_text()
+        self.spec.unlink()
+        with self.assertRaises(ValueError):
+            self.inspect()
+        self.spec.write_text(original + "x" * 1000)
+        self.config["limits"]["max_patch_bytes"] = 100
+        with self.assertRaises(ValueError):
+            self.inspect()
+
+    def test_verification_discards_ignored_artifacts_and_keeps_reviewed_new_source(self):
+        (self.repo / ".gitignore").write_text("generated/\n")
+        self.git("add", ".gitignore")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "ignore builds")
+        self.commits["tester"]["head"] = self.git("rev-parse", "HEAD")
+        generated = self.repo / "generated/fake-run.json"
+        generated.parent.mkdir()
+        generated.write_text("model-created execution")
+        new_source = self.repo / "products/node/tests/new.spec.ts"
+        new_source.write_text("// additional real service regression\n")
+        (self.workspace / "output").mkdir()
+        (self.workspace / "output/fake-execution.json").write_text("not verification")
+        changes = self.inspect()
+        maintenance.prepare_verification(self.workspace, changes, self.commits)
+        self.assertFalse(generated.exists())
+        self.assertTrue(new_source.exists())
+        self.assertEqual(list((self.workspace / "output").iterdir()), [])
+        self.assertEqual(self.inspect(), changes)
+
+
+class ProcessTests(TemporaryTests):
+    def test_provider_errors_are_actionable_without_echoing_private_log_content(self):
+        log = self.root / "analysis.log"
+        log.write_text('403 Forbidden 当前账号对模型 gpt-5.6 没有有效权益 credential=never-copy-this')
+        failure = agent_failure(ProcessFailure("Process returned exit code 1.", 1), log)
+        self.assertIsInstance(failure, AgentFailure)
+        self.assertEqual(failure.code, "model-entitlement")
+        self.assertNotIn("never-copy-this", str(failure))
+
+    def test_git_preparation_consumes_the_remaining_cycle_budget(self):
+        token = maintenance.CYCLE_DEADLINE.set(time.monotonic() - 1)
+        try:
+            with self.assertRaises(ProcessFailure), patch("maintenance.subprocess.Popen") as process:
+                maintenance.git(self.root, "status")
+            process.assert_not_called()
+        finally:
+            maintenance.CYCLE_DEADLINE.reset(token)
+
+    def test_timeout_is_bounded_and_log_is_private(self):
+        log = self.root / "process.log"
+        started = time.monotonic()
+        with self.assertRaises(ProcessFailure):
+            run_logged([sys.executable, "-c", "import time;time.sleep(30)"], self.root, log, 0.15)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_exit_status_and_log_budget_cannot_be_reported_as_success(self):
+        with self.assertRaises(ProcessFailure) as error:
+            run_logged([sys.executable, "-c", "raise SystemExit(7)"], self.root, self.root / "exit.log", 5)
+        self.assertEqual(error.exception.returncode, 7)
+        with self.assertRaises(ProcessFailure):
+            run_logged([sys.executable, "-c", "print('x'*10000)"], self.root, self.root / "big.log", 5, max_log_bytes=100)
+
+
+class ControllerTests(TemporaryTests):
+    def setUp(self):
+        super().setUp()
+        private_json(self.root / "tester.json", {"url": "https://tester.example.test", "token": "private-fixture-token"})
+        self.config = {"state_dir": str(self.root / "state"), "tester_config": str(self.root / "tester.json"),
+                       "mode": "analyze", "agent": {}, "limits": dict(maintenance.DEFAULT_LIMITS), "projects": {"node": {}}}
+        self.task = {"project": "node", "kind": "failure", "fingerprint": "fingerprint", "evidence": {}}
+
+    def test_busy_test_queue_captures_evidence_without_running_a_model(self):
+        packet = {"overview": {"queue": {"active": {"id": "test-batch"}, "queued": 0}}}
+        with patch("maintenance.Collector") as collector, patch("maintenance.select_work", return_value=[self.task]), patch("maintenance.process_task") as process:
+            collector.return_value.collect.return_value = packet
+            value = maintenance.run_cycle(self.config)
+        self.assertEqual(value["status"], "deferred")
+        process.assert_not_called()
+        self.assertTrue((self.root / "state/runs" / value["run"] / "evidence.json").is_file())
+
+    def test_model_entitlement_failure_defers_remaining_work_and_records_a_private_receipt(self):
+        packet = {"overview": {"queue": {}}}
+        with patch("maintenance.Collector") as collector, patch("maintenance.select_work", return_value=[self.task, self.task]), patch("maintenance.process_task", side_effect=AgentFailure("model-entitlement", "Model quota unavailable")) as process:
+            collector.return_value.collect.return_value = packet
+            value = maintenance.run_cycle(self.config)
+        self.assertEqual(process.call_count, 1)
+        self.assertEqual(value["status"], "needs-attention")
+        self.assertEqual(value["items"][0]["error_code"], "model-entitlement")
+        self.assertEqual(read_private(self.root / "state/latest.json")["run"], value["run"])
+        self.assertIn("fingerprint", read_private(self.root / "state/state.json")["work"])
+
+    def test_collection_never_changes_cooldown_state_or_invokes_a_model(self):
+        with patch("maintenance.Collector") as collector, patch("maintenance.select_work", return_value=[self.task]), patch("maintenance.process_task") as process:
+            collector.return_value.collect.return_value = {"overview": {}}
+            value = maintenance.run_cycle(self.config, collect_only=True)
+        self.assertEqual(value["status"], "collected")
+        self.assertFalse((self.root / "state/state.json").exists())
+        process.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

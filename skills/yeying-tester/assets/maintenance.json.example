@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "mode": "analyze",
+  "tester_config": "~/.config/yeying/tester.json",
+  "state_dir": "~/.local/state/yeying/tester-maintenance",
+  "source_repositories": {
+    "tester": "~/code/tester",
+    "node": "~/code/node",
+    "router": "~/code/router",
+    "wallet": "~/code/wallet",
+    "warehouse": "~/code/warehouse"
+  },
+  "fork_owner": "your-github-account",
+  "projects": {
+    "node": {"repositories": ["tester", "node"], "writable_repositories": ["tester", "node"], "checks": []},
+    "router": {"repositories": ["tester", "router", "node"], "writable_repositories": ["tester", "router"], "checks": []},
+    "wallet": {"repositories": ["tester", "wallet", "node", "router", "warehouse"], "writable_repositories": ["tester", "wallet"], "checks": []},
+    "warehouse": {"repositories": ["tester", "warehouse"], "writable_repositories": ["tester", "warehouse"], "checks": []}
+  },
+  "limits": {
+    "history_limit": 10,
+    "failure_projects_per_run": 1,
+    "agent_seconds": 900,
+    "cycle_seconds": 3600,
+    "retry_seconds": 21600,
+    "coverage_interval_seconds": 604800,
+    "pr_recheck_seconds": 86400,
+    "max_patch_files": 25,
+    "max_patch_bytes": 256000
+  },
+  "agent": {
+    "command": "/opt/codex/node_modules/.bin/codex",
+    "command_root": "/opt/codex",
+    "auth_file": "~/.codex/auth.json"
+  },
+  "delivery": {
+    "enabled": false,
+    "github_skill": "~/.codex/skills/yeying-github",
+    "github_config": "~/.yeying/skills/github/config.toml"
+  }
+}
