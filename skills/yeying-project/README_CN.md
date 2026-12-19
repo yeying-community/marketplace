@@ -64,3 +64,5 @@ python3 scripts/project_api.py projects
 - [文件柜文档同步](references/document-sync.md)
 - [API 与认证](references/api.md)
 - [本地 Agent 执行接口](references/execution-api.md)
+
+将本机测试、构建或部署命令交给 Project 运行时，使用执行接口中记录的 `project_execution_supervisor.py`。任务暂停、修订变化或控制面连续不可用时，它会停止受监督的进程 session，并且不会自动重跑遗留命令。

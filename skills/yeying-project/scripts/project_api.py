@@ -149,6 +149,7 @@ def request_api(
     raw: bool = False,
     profile: str = "project",
     extra_headers: dict[str, str] | None = None,
+    timeout: float = 30,
 ) -> Any:
     if profile not in {"project", "agent"}:
         raise ProjectApiError("Project API 凭据配置类型无效")
@@ -189,7 +190,7 @@ def request_api(
     headers.update(extra_headers or {})
     request = urllib.request.Request(url, data=body if method != "GET" else None, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             content = response.read()
             if raw:
                 return content

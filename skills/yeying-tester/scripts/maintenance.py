@@ -29,7 +29,7 @@ import tester
 
 
 SKILL = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG = Path.home() / ".config/yeying/tester-maintenance.json"
+DEFAULT_CONFIG = Path.home() / ".config/yeying/tester/maintenance.json"
 DEFAULT_LIMITS = {
     "history_limit": 10, "failure_projects_per_run": 1, "agent_seconds": 900, "cycle_seconds": 3600,
     "retry_seconds": 21600, "coverage_interval_seconds": 604800, "pr_recheck_seconds": 86400,
@@ -145,6 +145,15 @@ def load_config(path):
         raise ValueError("Unknown agent configuration keys.")
     if any(not isinstance(value, str) or not value for value in agent.values()):
         raise ValueError("Agent configuration values must be nonempty strings.")
+    for key in ("command", "command_root", "auth_file"):
+        if agent.get(key):
+            agent[key] = str((path.parent / Path(agent[key]).expanduser()).absolute())
+    if not agent.get("provider_url") and agent.get("auth_file"):
+        auth_path = Path(agent["auth_file"])
+        if auth_path.is_file():
+            credentials = read_private(auth_path)
+            if isinstance(credentials.get("url"), str) and credentials["url"].strip():
+                agent["provider_url"] = credentials["url"].strip()
     if agent.get("reasoning_effort") and agent["reasoning_effort"] not in ("minimal", "low", "medium", "high", "xhigh"):
         raise ValueError("Use a supported Codex reasoning effort.")
     if agent.get("provider_url"):
@@ -163,9 +172,6 @@ def load_config(path):
             if not isinstance(config[key], str):
                 raise ValueError("Configured filesystem locations must be strings.")
             config[key] = str((path.parent / Path(config[key]).expanduser()).absolute())
-    for key in ("command", "command_root", "auth_file"):
-        if agent.get(key):
-            agent[key] = str((path.parent / Path(agent[key]).expanduser()).absolute())
     for key in ("github_skill", "github_config"):
         if delivery.get(key):
             delivery[key] = str((path.parent / Path(delivery[key]).expanduser()).resolve())

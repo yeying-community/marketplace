@@ -82,6 +82,9 @@ def prepare_agent_home(config, directory):
     value = json.loads(auth.read_text())
     if not isinstance(value, dict) or not value.get("OPENAI_API_KEY") and not value.get("tokens"):
         raise ValueError("Codex authentication is unavailable.")
+    # The optional deployment endpoint is consumed by maintenance.py and
+    # written into config.toml. Keep it out of Codex's native auth.json copy.
+    value.pop("url", None)
     target = directory / "auth.json"
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as stream:

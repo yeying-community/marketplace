@@ -54,6 +54,21 @@ class ConfigurationTests(TemporaryTests):
         self.assertEqual(config["state_dir"], str(self.root / "state"))
         self.assertEqual(config["limits"]["failure_projects_per_run"], 1)
 
+    def test_default_configuration_uses_the_yeying_tester_directory(self):
+        self.assertEqual(maintenance.DEFAULT_CONFIG, Path.home() / ".config/yeying/tester/maintenance.json")
+
+    def test_model_provider_url_can_come_from_auth_file(self):
+        auth = self.root / "auth.json"
+        private_json(auth, {"OPENAI_API_KEY": "opaque-fixture-key-value", "url": "https://relay.example.test/v1"})
+        self.config["agent"] = {"auth_file": str(auth)}
+        self.assertEqual(self.load()["agent"]["provider_url"], "https://relay.example.test/v1")
+
+    def test_explicit_model_provider_url_overrides_auth_file_url(self):
+        auth = self.root / "auth.json"
+        private_json(auth, {"OPENAI_API_KEY": "opaque-fixture-key-value", "url": "https://relay.example.test/v1"})
+        self.config["agent"] = {"auth_file": str(auth), "provider_url": "https://other.example.test/v1"}
+        self.assertEqual(self.load()["agent"]["provider_url"], "https://other.example.test/v1")
+
     def test_unknown_or_removed_fields_fail_visibly(self):
         self.config["cron"] = "* * * * *"
         with self.assertRaises(ValueError):
@@ -144,11 +159,13 @@ class FilesystemTests(TemporaryTests):
 
     def test_agent_home_contains_only_a_temporary_model_credential_and_minimal_config(self):
         auth = self.root / "auth.json"
-        private_json(auth, {"OPENAI_API_KEY": "opaque-fixture-key-value"})
+        private_json(auth, {"OPENAI_API_KEY": "opaque-fixture-key-value", "url": "https://relay.example.test/v1"})
         home = self.root / "agent-home"
-        prepare_agent_home({"auth_file": str(auth), "model": "configured-model", "provider_url": "https://model.example.test/v1"}, home)
+        prepare_agent_home({"auth_file": str(auth), "model": "configured-model", "provider_url": "https://relay.example.test/v1"}, home)
         self.assertEqual(set(path.name for path in home.iterdir()), {"auth.json", "config.toml"})
         self.assertNotIn("opaque-fixture-key-value", (home / "config.toml").read_text())
+        self.assertNotIn('"url"', (home / "auth.json").read_text())
+        self.assertIn("https://relay.example.test/v1", (home / "config.toml").read_text())
         self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
 
     def test_sandbox_excludes_host_home_and_deployment(self):

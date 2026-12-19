@@ -21,7 +21,7 @@ From the skill directory, verify access with `python3 scripts/tester.py overview
 
 ### Maintenance
 
-Create the separate private `~/.config/yeying/tester-maintenance.json` from [the example](assets/maintenance.json.example). Read [maintenance operations](references/maintenance.md) before configuring model authentication, repository scope, verification or GitHub delivery. Python 3.10+, Git, a working Codex CLI and Linux bubblewrap are required for the model phases. Collection uses only the Python standard library.
+Create the separate private `~/.config/yeying/tester/maintenance.json` from [the example](assets/maintenance.json.example). Read [maintenance operations](references/maintenance.md) before configuring model authentication, repository scope, verification or GitHub delivery. Python 3.10+, Git, a working Codex CLI and Linux bubblewrap are required for the model phases. Collection uses only the Python standard library.
 
 ```bash
 python3 scripts/maintenance.py doctor

@@ -93,6 +93,11 @@ python3 scripts/project_api.py execution-report --task-id 123 --run-id 456 --sta
 python3 scripts/project_api.py execution-target --task-id 123 --revision 1 --head-sha "<commit-sha>" --pull-number 78
 python3 scripts/project_api.py execution-sync --task-id 123
 
+# 将本机前台命令绑定到运行，Project 暂停或控制面断连时自动停止
+python3 scripts/project_execution_supervisor.py \
+  --task-id 123 --run-id 456 --state .project/run-456.json \
+  -- python3 -m unittest discover
+
 # Task execution archive
 python3 scripts/project_execution_archive.py start --project-id 8 --task-id 123 --source-tool codex --model "<model-id>" --session-id "<native-session-id>" --state /path/to/repository/.project/execution-123.json --output-dir /path/to/repository/.project/execution-123 --lifecycle-file /path/to/repository/.project/lifecycle-123.json
 python3 scripts/project_execution_archive.py append --state /path/to/repository/.project/execution-123.json --role user --content "用户请求"
@@ -164,6 +169,12 @@ All successful commands print JSON to stdout. Failures print a concise error to 
 10. Keep the user's chat response aligned with what was written back to Project.
 
 For automation-managed tasks, follow [references/execution-api.md](references/execution-api.md). The server task revision and approval gates are authoritative. Keep `project_lifecycle.py` for legacy task compatibility, local recovery and archive metadata. Do not use its local `advance` result as Project task status.
+
+### 本机执行监督器
+
+`scripts/project_execution_supervisor.py` 为每个本机前台命令创建独立进程 session，并以锁文件防止同一运行重复启动。它使用 Agent 令牌轮询 Project，发现任务暂停、任务修订变化、运行离开 `running` 或控制面连续不可用达到 `--control-timeout`（默认 30 秒）时停止整个 session。停止先发 `SIGTERM`，超过 `--stop-grace`（默认 5 秒）再发 `SIGKILL`，同时回收直接子进程并更新运行状态。
+
+监督器重启时会根据保存的 PID、PGID、session、启动时间和进程命令摘要校验旧进程，校验通过后清理旧 session，并以 `recovered_stopped` 结束本次调用，不会自动重跑命令。校验失败会拒绝发信号。此机制只覆盖命令创建且仍属于该 session 的进程，脱离 session 的后台子进程或外部服务需要各自的清理机制。监督器不是 Codex、Claude 等宿主的原生中断实现。
 
 Task comments, lifecycle record publication, and execution archive publication automatically call Project's task-dialog endpoint. If the task has no `dialog_id`, Project creates the chat and returns its reusable ID. The caller still needs project membership and task visibility.
 

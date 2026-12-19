@@ -21,7 +21,7 @@
 
 ### 维护执行
 
-从[配置样例](assets/maintenance.json.example)创建独立的私有 `~/.config/yeying/tester-maintenance.json`。配置模型认证、仓库范围、验证命令或 GitHub 交付前，先阅读[维护手册](references/maintenance.md)。模型阶段需要 Python 3.10 以上、Git、可用 Codex CLI 和 Linux bubblewrap。证据采集只依赖 Python 标准库。
+从[配置样例](assets/maintenance.json.example)创建独立的私有 `~/.config/yeying/tester/maintenance.json`。配置模型认证、仓库范围、验证命令或 GitHub 交付前，先阅读[维护手册](references/maintenance.md)。模型阶段需要 Python 3.10 以上、Git、可用 Codex CLI 和 Linux bubblewrap。证据采集只依赖 Python 标准库。
 
 ```bash
 python3 scripts/maintenance.py doctor

@@ -20,15 +20,15 @@ Repair and delivery need a project-specific verification environment. An analysi
 
 Install `yeying-tester` and `yeying-github` from the same reviewed Marketplace checkout into the Agent skill directory. Python 3.10 or newer, Git, Linux bubblewrap and a working Codex CLI are required for model execution. Collection and unit tests use the Python standard library. The GitHub skill handles its own TOML and authentication compatibility.
 
-Keep the existing read-only Tester connection in `~/.config/yeying/tester.json`. Copy [maintenance.json.example](../assets/maintenance.json.example) to `~/.config/yeying/tester-maintenance.json`, restrict it to mode `0600`, and update the repository paths and Codex locations. Restrict `state_dir` to mode `0700`.
+Keep the existing read-only Tester connection in `~/.config/yeying/tester.json`. Copy [maintenance.json.example](../assets/maintenance.json.example) to `~/.config/yeying/tester/maintenance.json`, restrict it to mode `0600`, and update the repository paths and Codex locations. Restrict `state_dir` to mode `0700`.
 
 ```bash
-install -d -m 700 ~/.config/yeying ~/.local/state/yeying/tester-maintenance
-install -m 600 assets/maintenance.json.example ~/.config/yeying/tester-maintenance.json
-python3 scripts/maintenance.py --config ~/.config/yeying/tester-maintenance.json doctor
-python3 scripts/maintenance.py --config ~/.config/yeying/tester-maintenance.json run --collect-only
-python3 scripts/maintenance.py --config ~/.config/yeying/tester-maintenance.json run --project router
-python3 scripts/maintenance.py --config ~/.config/yeying/tester-maintenance.json status
+install -d -m 700 ~/.config/yeying/tester ~/.local/state/yeying/tester-maintenance
+install -m 600 assets/maintenance.json.example ~/.config/yeying/tester/maintenance.json
+python3 scripts/maintenance.py --config ~/.config/yeying/tester/maintenance.json doctor
+python3 scripts/maintenance.py --config ~/.config/yeying/tester/maintenance.json run --collect-only
+python3 scripts/maintenance.py --config ~/.config/yeying/tester/maintenance.json run --project router
+python3 scripts/maintenance.py --config ~/.config/yeying/tester/maintenance.json status
 ```
 
 These commands do not create a periodic task. A production deployment must record separately whether a scheduler has actually been configured and enabled.
@@ -48,9 +48,9 @@ These commands do not create a periodic task. A production deployment must recor
 | `test_lock_file` | Optional existing Tester lock file. Verification attempts this lock without waiting |
 | `agent.command` | Explicit Codex executable path |
 | `agent.command_root` | Installation directory that must be visible read-only inside bubblewrap |
-| `agent.auth_file` | Existing private Codex auth JSON. A temporary copy is removed after each subprocess |
+| `agent.auth_file` | Existing private Codex auth JSON. A temporary copy is removed after each subprocess. An optional top-level `url` supplies the model endpoint when `agent.provider_url` is unset |
 | `agent.model` | Optional model already authorized for the deployment account |
-| `agent.provider_url` | Optional HTTPS Responses API endpoint without embedded credentials |
+| `agent.provider_url` | Optional HTTPS Responses API endpoint without embedded credentials. This explicit value takes precedence over `auth_file.url` |
 | `agent.reasoning_effort` | Optional configured Codex reasoning effort |
 | `delivery.enabled` | `false` by default. Requires explicit workflow authorization and usable verification before being enabled |
 | `delivery.github_skill` | Installed `yeying-github` directory |
@@ -58,6 +58,8 @@ These commands do not create a periodic task. A production deployment must recor
 | `delivery.author_name`, `delivery.author_email` | Optional Git author identity for controller-created commits |
 
 Relative configuration paths resolve against the maintenance JSON directory. `~` resolves to the invoking account. Unknown configuration fields are rejected. `tester.py --config <json> …` can select a different Tester connection for an interactive query.
+
+The Codex credential JSON may contain `OPENAI_API_KEY` and an optional `url`, for example `{"OPENAI_API_KEY":"…","url":"https://relay.example/v1"}`. Keep the credential file at mode `0600`. The maintenance controller copies only the credential fields into the temporary Codex home and writes the endpoint into its temporary `config.toml`.
 
 ### Work and cost limits
 
