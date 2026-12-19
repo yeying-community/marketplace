@@ -100,6 +100,21 @@ class ProjectApiExecutionTest(unittest.TestCase):
             self.assertEqual(calls[0][2]["claim_id"], saved["claim_request_id"])
             self.assertEqual(calls[0][2]["identity"]["session_id"], "thread-1")
 
+    def test_execution_claim_does_not_reach_server_if_claim_key_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-claim", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--source-tool", "codex", "--model", "gpt-test",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "write_execution_state", side_effect=OSError("read-only")), \
+                    mock.patch.object(project_api, "request_api") as request, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 1)
+
+            request.assert_not_called()
+            self.assertFalse(state_path.exists())
+
     def test_execution_claim_retries_with_persisted_request_id_after_lost_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "run.json"
@@ -209,6 +224,106 @@ class ProjectApiExecutionTest(unittest.TestCase):
             self.assertEqual(calls[0]["event_key"], calls[1]["event_key"])
             self.assertNotEqual(calls[1]["event_key"], calls[2]["event_key"])
             self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+
+    def test_execution_report_does_not_reach_server_if_event_key_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 12,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+            })
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "running", "--summary", "验证中",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "write_execution_state", side_effect=OSError("disk full")), \
+                    mock.patch.object(project_api, "request_api") as request, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 1)
+
+            request.assert_not_called()
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["run_secret"], "private-run-key")
+            self.assertNotIn("pending_report", saved)
+
+    def test_definitive_server_rejection_clears_stale_run_secret_and_report_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 12,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+                "pending_report": {
+                    "status": "running",
+                    "summary": "stale run",
+                    "event_key": "skill:34:stale-event",
+                },
+            })
+            rejection = project_api.ProjectApiError(
+                "执行身份已失效或未获授权 private-run-key", server_rejected=True,
+            )
+            output = []
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "running", "--summary", "stale run",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=rejection), \
+                    mock.patch("builtins.print", side_effect=lambda value, **_kwargs: output.append(value)):
+                self.assertEqual(project_api.main(), 1)
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIsNone(saved["run_secret"])
+            self.assertNotIn("pending_report", saved)
+            self.assertEqual(saved["last_report_rejection"]["message"], "执行身份已失效或未获授权 [redacted]")
+            self.assertTrue(saved["last_report_rejection"]["terminal"])
+            self.assertNotIn("private-run-key", "\n".join(output))
+            self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+
+    def test_nonterminal_report_rejection_keeps_valid_secret_and_uses_a_new_key_after_correction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "run.json"
+            project_api.write_execution_state(state_path, {
+                "task_id": 12,
+                "run_id": 34,
+                "run_secret": "private-run-key",
+            })
+            calls = []
+
+            def request(_config, _method, _path, params, **kwargs):
+                calls.append((params, kwargs))
+                if len(calls) == 1:
+                    raise project_api.ProjectApiError("回报摘要超过允许长度", server_rejected=True)
+                return {"id": 34, "status": "running"}
+
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "running", "--summary", "过长摘要",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=request), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 1)
+
+            rejected = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(rejected["run_secret"], "private-run-key")
+            self.assertNotIn("pending_report", rejected)
+            self.assertFalse(rejected["last_report_rejection"]["terminal"])
+
+            with mock.patch.object(sys, "argv", [
+                "project_api.py", "execution-report", "--task-id", "12", "--run-id", "34",
+                "--state", str(state_path), "--status", "running", "--summary", "修正后的摘要",
+            ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                    mock.patch.object(project_api, "request_api", side_effect=request), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(project_api.main(), 0)
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["run_secret"], "private-run-key")
+            self.assertEqual(saved["last_report"]["summary"], "修正后的摘要")
+            self.assertNotIn("last_report_rejection", saved)
+            self.assertNotEqual(calls[0][0]["event_key"], calls[1][0]["event_key"])
+            self.assertEqual(calls[0][1]["extra_headers"]["X-YY-Run-Secret"], "private-run-key")
+            self.assertEqual(calls[1][1]["extra_headers"]["X-YY-Run-Secret"], "private-run-key")
 
     def test_execution_target_and_sync_use_project_profile(self):
         calls = []

@@ -32,7 +32,16 @@ from project_config import ConfigError, load as load_project_config
 
 
 class ProjectApiError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, server_rejected: bool = False):
+        super().__init__(message)
+        self.server_rejected = server_rejected
+
+
+TERMINAL_EXECUTION_REPORT_REJECTIONS = (
+    "执行身份已失效或未获授权",
+    "执行状态已结束或任务已暂停",
+    "任务版本已更新，请刷新后重试",
+)
 
 
 def normalize_comment_content(content: str) -> str:
@@ -192,7 +201,10 @@ def request_api(
         raise ProjectApiError(f"请求 Project 失败: {exc}") from exc
 
     if payload.get("ret") != 1:
-        raise ProjectApiError(str(payload.get("msg") or "Project API 返回失败"))
+        raise ProjectApiError(
+            str(payload.get("msg") or "Project API 返回失败"),
+            server_rejected=payload.get("ret") == 0,
+        )
     return payload.get("data")
 
 
@@ -631,12 +643,35 @@ def main() -> int:
                     "event_key": event_key,
                 }
                 write_execution_state(state_path, state)
-            data = request_api(config, "POST", "/api/project/execution/report", {
-                "task_id": args.task_id, "run_id": args.run_id, "status": args.status,
-                "summary": args.summary, "event_key": event_key,
-            }, profile="agent", extra_headers={"X-YY-Run-Secret": secret})
+            try:
+                data = request_api(config, "POST", "/api/project/execution/report", {
+                    "task_id": args.task_id, "run_id": args.run_id, "status": args.status,
+                    "summary": args.summary, "event_key": event_key,
+                }, profile="agent", extra_headers={"X-YY-Run-Secret": secret})
+            except ProjectApiError as exc:
+                if exc.server_rejected:
+                    # A rejected event key cannot recover a report. A run key
+                    # remains useful for correcting non-terminal report errors.
+                    rejection_message = str(exc)
+                    if secret in rejection_message:
+                        rejection_message = rejection_message.replace(secret, "[redacted]")
+                        exc.args = (rejection_message,)
+                    state.pop("pending_report", None)
+                    terminal_rejection = any(
+                        reason in rejection_message for reason in TERMINAL_EXECUTION_REPORT_REJECTIONS
+                    )
+                    if terminal_rejection:
+                        state["run_secret"] = None
+                    state["last_report_rejection"] = {
+                        "message": rejection_message,
+                        "terminal": terminal_rejection,
+                        "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    }
+                    write_execution_state(state_path, state)
+                raise
             state["last_report"] = {"status": args.status, "summary": args.summary}
             state.pop("pending_report", None)
+            state.pop("last_report_rejection", None)
             if args.status in {"succeeded", "failed"}:
                 state["run_secret"] = None
                 state["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
