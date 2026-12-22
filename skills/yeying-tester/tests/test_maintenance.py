@@ -390,6 +390,36 @@ class PatchTests(TemporaryTests):
 
 
 class ProcessTests(TemporaryTests):
+    def test_git_failure_keeps_diagnostics_private_and_out_of_summary(self):
+        log = self.root / "private/git.log"
+        token = maintenance.GIT_DIAGNOSTICS.set(log)
+        try:
+            with self.assertRaises(ProcessFailure) as caught:
+                maintenance.git(self.root, "fixture-unknown-command")
+        finally:
+            maintenance.GIT_DIAGNOSTICS.reset(token)
+        self.assertIn("Git fixture-unknown-command failed", str(caught.exception))
+        self.assertNotIn("not a git command", str(caught.exception))
+        self.assertIn("not a git command", log.read_text())
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_git_diagnostics_are_bounded_and_reject_symlinks(self):
+        log = self.root / "git.log"
+        token = maintenance.GIT_DIAGNOSTICS.set(log)
+        try:
+            for _ in range(30):
+                maintenance.git_diagnostic(["git", "fetch"], "x" * 100000, "y" * 100000, 128)
+            self.assertLessEqual(log.stat().st_size, 1024 * 1024)
+            log.unlink()
+            actual = self.root / "actual"
+            actual.write_text("keep")
+            log.symlink_to(actual)
+            with self.assertRaises(OSError):
+                maintenance.git_diagnostic(["git"], "", "", 128)
+            self.assertEqual(actual.read_text(), "keep")
+        finally:
+            maintenance.GIT_DIAGNOSTICS.reset(token)
+
     def test_provider_errors_are_actionable_without_echoing_private_log_content(self):
         log = self.root / "analysis.log"
         log.write_text('403 Forbidden 当前账号对模型 gpt-5.6 没有有效权益 credential=never-copy-this')
@@ -421,6 +451,70 @@ class ProcessTests(TemporaryTests):
         self.assertEqual(error.exception.returncode, 7)
         with self.assertRaises(ProcessFailure):
             run_logged([sys.executable, "-c", "print('x'*10000)"], self.root, self.root / "big.log", 5, max_log_bytes=100)
+
+
+class RepositoryPreparationTests(TemporaryTests):
+    def test_successful_ssh_transport_is_preserved(self):
+        url = "git@github.com:yeying-community/node.git"
+        with patch("maintenance.git", return_value="") as command:
+            self.assertEqual(maintenance.fetch_github_main(self.root, "upstream", url), url)
+        command.assert_called_once_with(self.root, "fetch", "--no-tags", "upstream", "main")
+
+    def test_failed_https_has_one_ssh_attempt_for_the_same_repository(self):
+        url = "https://github.com/yeying-community/node.git"
+        with patch("maintenance.git", side_effect=[ProcessFailure("fetch failed", 128), "", ""]) as command:
+            actual = maintenance.fetch_github_main(self.root, "upstream", url)
+        self.assertEqual(actual, "git@github.com:yeying-community/node.git")
+        self.assertEqual(command.call_count, 3)
+        self.assertEqual(command.call_args_list[1].args,
+                         (self.root, "remote", "set-url", "upstream", actual))
+
+    def test_failed_ssh_has_one_https_attempt_without_a_retry_loop(self):
+        url = "ssh://git@github.com/yeying-community/node.git"
+        with patch("maintenance.git", side_effect=[ProcessFailure("fetch failed", 128), "", ProcessFailure("failed", 128)]) as command:
+            with self.assertRaises(ProcessFailure):
+                maintenance.fetch_github_main(self.root, "upstream", url)
+        self.assertEqual(command.call_count, 3)
+        self.assertEqual(command.call_args_list[1].args[-1], "https://github.com/yeying-community/node.git")
+
+    def test_timeout_does_not_start_a_second_transport(self):
+        with patch("maintenance.git", side_effect=ProcessFailure("time budget exhausted")) as command:
+            with self.assertRaises(ProcessFailure):
+                maintenance.fetch_github_main(self.root, "upstream", "git@github.com:community/node.git")
+        self.assertEqual(command.call_count, 1)
+
+    def test_credentials_and_non_github_hosts_are_rejected_before_fetch(self):
+        for url in ("https://secret@github.com/community/node.git", "git@other.example:community/node.git"):
+            with self.subTest(url=url), patch("maintenance.git") as command:
+                with self.assertRaises(ValueError):
+                    maintenance.fetch_github_main(self.root, "upstream", url)
+                command.assert_not_called()
+
+    def test_repository_clones_keep_the_source_transport_and_source_untouched(self):
+        source = self.root / "original"
+        url = "git@github.com:yeying-community/node.git"
+        config = {"mode": "analyze", "projects": {"node": {"repositories": ["node"]}},
+                  "source_repositories": {"node": str(source)}}
+        calls = []
+
+        def command(repo, *arguments, **kwargs):
+            calls.append((repo, *arguments))
+            if arguments == ("remote",):
+                return "origin\nupstream"
+            if arguments == ("remote", "get-url", "upstream"):
+                return url
+            if arguments and arguments[0] == "rev-parse":
+                return "a" * 40
+            return ""
+
+        with patch("maintenance.git", side_effect=command), patch("maintenance.fetch_github_main", return_value=url) as fetch:
+            receipt = maintenance.prepare_repositories(config, {"project": "node"}, self.root / "workspace")
+        destination = self.root / "workspace/repositories/node"
+        self.assertIn((destination, "remote", "add", "upstream", url), calls)
+        fetch.assert_called_once_with(destination, "upstream", url)
+        source_calls = [call[1] for call in calls if call[0] == source]
+        self.assertEqual(source_calls, ["remote", "remote", "clone"])
+        self.assertEqual(receipt["node"]["fetch_transport"], "ssh")
 
 
 class ControllerTests(TemporaryTests):

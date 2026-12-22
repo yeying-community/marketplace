@@ -135,7 +135,7 @@ python3 scripts/github_app_login.py --project private-repo
 Skill 不发送专门用于判断 public/private 的元数据请求。实际操作直接验证访问权限：
 
 1. API 发布使用 `fork_token` 读取并更新个人 fork。
-2. PR 查询、创建和更新使用 `pull_request_token` 访问 upstream。
+2. PR 查询、创建和更新以及 review/反馈/检查状态读取使用 `pull_request_token`。读取 PR head 上的 checks 和 statuses 时，该凭证必须能读取社区仓库和 Fork 仓库。
 3. GitHub App user token 同时承担两个职责。
 
 Token 本身不会被消耗，但实际 API 请求计入 GitHub rate limit。普通用户 Token 通常是每小时 5000 次；实际额度以 GitHub 响应和账号策略为准。
@@ -145,7 +145,7 @@ Token 本身不会被消耗，但实际 API 请求计入 GitHub rate limit。普
 | 字段 | API 模式 | Git 模式 |
 | --- | --- | --- |
 | `fork_token` | 上传本地已提交对象并更新个人 `origin/main` | 不使用，Git 使用 SSH 或 HTTPS credential helper |
-| `pull_request_token` | 读取所需仓库和 PR 数据，并查询、创建或更新 upstream PR | 临时映射为 `GH_TOKEN` 传给 `pr.sh`/`gh` |
+| `pull_request_token` | 读取仓库、PR、review、评论、线程、checks 和 statuses，并查询、创建或更新 upstream PR | 临时映射为 `GH_TOKEN` 传给 `pr.sh`/`gh` |
 
 API 模式要求两个字段。Git 模式允许 `fork_token` 为空，但要求 `pull_request_token`。
 
@@ -192,7 +192,7 @@ workflow
 Fine-grained PAT：
 
 - `fork_token`：个人 fork 的 Metadata read、Contents read/write。
-- `pull_request_token`：社区 upstream 的 Metadata read、Pull requests read/write。
+- `pull_request_token`：社区 upstream 的 Metadata read、Pull requests read/write 和 Issues read，以及社区 upstream 与个人 Fork 的 Checks read、Commit statuses read。只使用 `pr-status` 时，对应权限只需 read。
 - 私有交付时，PR 凭证必须具备创建跨仓库 PR 所需的访问权限。
 - Fine-grained PAT 绑定一个 resource owner，跨 owner 私有 fork 可能无法由一个 Token 覆盖。
 
@@ -200,7 +200,7 @@ Fine-grained PAT：
 
 - User access token 权限是用户权限、App 权限和 installation 仓库范围的交集。
 - App 必须安装到 fork 和 upstream 两边，授权用户也必须访问两端。
-- App 需要 Metadata read、Contents read/write 和 Pull requests read/write。
+- App 需要 Metadata read、Contents read/write、Pull requests read/write、Issues read、Checks read 和 Commit statuses read。只使用 `pr-status` 时，Contents 和 Pull requests 只需 read。
 - Device Flow 适合本地 Agent 环境。
 - Installation token 只属于一个 installation 且一小时过期，不作为跨 owner PR 的默认组合凭证。
 
@@ -209,6 +209,16 @@ Fine-grained PAT：
 - `sync.sh` 不接收 PAT 或 GitHub App Token；fetch/push 使用 SSH Key 或 HTTPS credential helper。
 - `pr.sh`/`gh` 只接收最终解析出的 `pull_request_token`，临时映射为 `GH_TOKEN`。
 - Git 模式不支持 `--allow-dirty`。
+
+## GitHub Actions 只读集成
+
+仓库中的 `.github/workflows/yeying-github-pr-status.yml` 是只读状态采集示例。它使用 `pull_request_target`，从 base 仓库默认分支检出可信的 Skill 代码，并根据 PR 事件配置 `origin` 和 `upstream`。Workflow 使用 Actions 的 `github.token` 生成临时配置文件，然后执行 `github_review.py pr-status` 并上传 JSON Artifact。
+
+该 Workflow 只授予 `contents`、`pull-requests`、`issues`、`checks` 和 `statuses` 的 read 权限。不要在 `pull_request_target` 中检出或执行 PR head 的代码。Workflow 不回复评论、提交 review、更新 PR、推送或合并。
+
+公开跨 Fork PR 通常可以使用内置 `github.token`。私有 Fork 如果需要额外凭证，应将 PAT 或 GitHub App user token 存入 Actions Secret，并保持 Workflow 只运行 base 分支中的可信脚本。Token 需要能够读取社区仓库和 PR head Fork 的 checks 与 commit statuses。权限不足时报告会标记为不完整。
+
+Workflow 生成的报告是单次 Artifact。它不等同于本地反馈 tracker，也不改变仓库 ruleset 或必需检查策略。采集 Workflow 在自身仍执行时，报告可能显示该 Workflow 的 check 为 `pending`。
 
 ## 安全规则
 

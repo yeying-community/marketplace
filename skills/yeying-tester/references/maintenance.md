@@ -20,6 +20,8 @@ Repair and delivery need a project-specific verification environment. An analysi
 
 Install `yeying-tester` and `yeying-github` from the same reviewed Marketplace checkout into the Agent skill directory. Python 3.10 or newer, Git, Linux bubblewrap and a working Codex CLI are required for model execution. Collection and unit tests use the Python standard library. The GitHub skill handles its own TOML and authentication compatibility.
 
+Repository preparation preserves each source checkout's GitHub remote transport. When a fetch fails, it tries the other canonical GitHub transport once, using SSH or HTTPS for the same owner and repository. SSH uses the invoking account's existing SSH configuration with noninteractive authentication and host-key verification. Existing source checkouts and their remotes stay unchanged. A transport timeout consumes the current cycle budget and stops that fetch. Failed Git commands retain bounded diagnostics in the invocation's private `git.log`.
+
 Keep the existing read-only Tester connection in `~/.config/yeying/tester.json`. Copy [maintenance.json.example](../assets/maintenance.json.example) to `~/.config/yeying/tester/maintenance.json`, restrict it to mode `0600`, and update the repository paths and Codex locations. Restrict `state_dir` to mode `0700`.
 
 ```bash
@@ -104,6 +106,7 @@ state_dir/
     summary.json
     <project>-<kind>/
       source-commits.json
+      git.log
       analysis.json
       repair.json
       verification.json

@@ -1,0 +1,96 @@
+name: YeYing GitHub PR Status
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+  statuses: read
+
+jobs:
+  pr-status:
+    name: Collect PR review evidence
+    runs-on: ubuntu-latest
+
+    steps:
+      # pull_request_target checks out the base repository's default branch.
+      # Never replace this with the untrusted pull-request head checkout.
+      - name: Checkout trusted Skill code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          repository: ${{ github.repository }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure the PR route
+        env:
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+        run: |
+          set -euo pipefail
+
+          test -n "$HEAD_REPOSITORY"
+          test -n "$BASE_REPOSITORY"
+          git remote remove origin || true
+          git remote remove upstream || true
+          git remote add origin "https://github.com/${HEAD_REPOSITORY}.git"
+          git remote add upstream "https://github.com/${BASE_REPOSITORY}.git"
+
+      - name: Create private review configuration
+        env:
+          GH_REVIEW_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          token = os.environ["GH_REVIEW_TOKEN"]
+          token = token.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
+          path = Path(".github-review-config.toml")
+          path.write_text(
+              "[github]\n"
+              'mode = "api"\n'
+              f'pull_request_token = "{token}"\n',
+              encoding="utf-8",
+          )
+          path.chmod(0o600)
+          PY
+
+      - name: Read reviews, feedback, and checks
+        run: |
+          set -euo pipefail
+
+          python3 skills/yeying-github/scripts/github_review.py pr-status \
+            --config .github-review-config.toml \
+            --number "${{ github.event.pull_request.number }}" \
+            --output review-pr-status.json
+
+      - name: Upload read-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yeying-github-pr-status-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          path: review-pr-status.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove the temporary credential file
+        if: always()
+        run: rm -f .github-review-config.toml

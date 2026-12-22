@@ -39,6 +39,7 @@ PROTECTED_PATH = re.compile(r"(?:^|/)(?:\.git(?:hub)?|\.codex|\.claude|\.env(?:\
 PROTECTED_FILE = re.compile(r"(?:^|/)(?:config\.(?:yaml|yml|toml|js)|auth\.json|.*\.(?:pem|key)|maintenance\.json|tester\.env)$")
 WEAKENING = re.compile(r"\b(?:test|it|describe)\.(?:skip|fixme|fail|only)\s*\(|\b(?:route|request)\.fulfill\s*\(|\bwaitForTimeout\s*\(")
 CYCLE_DEADLINE = ContextVar("tester_maintenance_deadline", default=None)
+GIT_DIAGNOSTICS = ContextVar("tester_maintenance_git_diagnostics", default=None)
 
 
 class Busy(RuntimeError):
@@ -201,10 +202,20 @@ def git(repo, *arguments, timeout=90):
     if timeout <= 0:
         raise ProcessFailure("The maintenance cycle exhausted its time budget.")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(repo), *arguments]
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    environment.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes")
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, start_new_session=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}) as process:
+                          text=True, start_new_session=True, env=environment) as process:
         try:
-            stdout, _ = process.communicate(timeout=timeout)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = process.communicate()
+            git_diagnostic(argv, stdout, stderr, "timeout")
+            raise ProcessFailure("A Git command exceeded its preparation time budget. See private git.log.") from None
         except BaseException:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -213,8 +224,25 @@ def git(repo, *arguments, timeout=90):
             process.wait()
             raise
     if process.returncode:
-        raise ProcessFailure("A Git preparation or verification command failed.", process.returncode)
+        git_diagnostic(argv, stdout, stderr, process.returncode)
+        operation = arguments[0] if arguments else "command"
+        raise ProcessFailure(f"Git {operation} failed with exit code {process.returncode}. See private git.log.", process.returncode)
     return stdout.strip()
+
+
+def git_diagnostic(argv, stdout, stderr, result):
+    """Keep bounded preparation diagnostics outside source and public receipts."""
+    path = GIT_DIAGNOSTICS.get()
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        remaining = max(0, 1024 * 1024 - os.fstat(output.fileno()).st_size)
+        entry = json.dumps({"argv": argv, "result": result, "stdout": stdout[-32768:], "stderr": stderr[-32768:]},
+                           ensure_ascii=False).encode() + b"\n"
+        output.write(entry[:remaining])
 
 
 def github_identity(remote):
@@ -225,6 +253,22 @@ def github_identity(remote):
         if match and re.fullmatch(r"[A-Za-z0-9_.-]+", match[1]) and re.fullmatch(r"[A-Za-z0-9_.-]+", match[2]):
             return match[1], match[2]
     raise ValueError("Maintenance repository remotes must identify a GitHub repository without credentials.")
+
+
+def fetch_github_main(repo, remote, url):
+    """Try at most two credential-free transports for the same repository."""
+    owner, repository = github_identity(url)
+    try:
+        git(repo, "fetch", "--no-tags", remote, "main")
+        return url
+    except ProcessFailure as error:
+        if error.returncode is None:
+            raise
+    alternate = (f"git@github.com:{owner}/{repository}.git" if url.startswith("https://")
+                 else f"https://github.com/{owner}/{repository}.git")
+    git(repo, "remote", "set-url", remote, alternate)
+    git(repo, "fetch", "--no-tags", remote, "main")
+    return alternate
 
 
 def prepare_repositories(config, task, workspace):
@@ -240,17 +284,18 @@ def prepare_repositories(config, task, workspace):
         destination = locations / name
         git(source, "clone", "--template=", "--no-local", "--no-hardlinks", "--no-checkout",
             str(source), str(destination), timeout=120)
-        git(destination, "remote", "set-url", "origin", f"https://github.com/{owner}/{repository}.git")
-        git(destination, "remote", "add", "upstream", f"https://github.com/{owner}/{repository}.git")
-        git(destination, "fetch", "--no-tags", "upstream", "main")
+        git(destination, "remote", "set-url", "origin", upstream)
+        git(destination, "remote", "add", "upstream", upstream)
+        fetched_url = fetch_github_main(destination, "upstream", upstream)
         baseline = git(destination, "rev-parse", "FETCH_HEAD")
         pending = ""
         if config["mode"] == "repair":
-            origin = f"https://github.com/{config['fork_owner']}/{repository}.git"
+            origin = (f"https://github.com/{config['fork_owner']}/{repository}.git" if fetched_url.startswith("https://")
+                      else f"git@github.com:{config['fork_owner']}/{repository}.git")
             if github_identity(origin) == (owner, repository):
                 raise ValueError("Repair requires a personal fork distinct from the community repository.")
             git(destination, "remote", "set-url", "origin", origin)
-            git(destination, "fetch", "--no-tags", "origin", "main")
+            fetch_github_main(destination, "origin", origin)
             fork = git(destination, "rev-parse", "FETCH_HEAD")
             # Do not combine autonomous edits with unrelated unmerged contributor work.
             pending = git(destination, "log", "--format=%B%x00", f"{baseline}..{fork}")
@@ -275,7 +320,8 @@ def prepare_repositories(config, task, workspace):
         commits[name] = {"head": baseline, "tree": git(destination, "rev-parse", "HEAD^{tree}"),
                          "community_head": git(destination, "rev-parse", "upstream/main"),
                          "pending_maintenance": bool(pending),
-                         "upstream": f"{owner}/{repository}"}
+                         "upstream": f"{owner}/{repository}",
+                         "fetch_transport": "https" if fetched_url.startswith("https://") else "ssh"}
     return commits
 
 
@@ -573,7 +619,11 @@ def process_task(config, task, run, remaining):
     private.mkdir(mode=0o700)
     workspace = private / "workspace"
     workspace.mkdir(mode=0o700)
-    commits = prepare_repositories(config, task, workspace)
+    diagnostics = GIT_DIAGNOSTICS.set(private / "git.log")
+    try:
+        commits = prepare_repositories(config, task, workspace)
+    finally:
+        GIT_DIAGNOSTICS.reset(diagnostics)
     private_json(workspace / "evidence.json", task)
     private_json(private / "source-commits.json", commits)
     secrets = configured_secrets(config)
