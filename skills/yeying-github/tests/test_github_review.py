@@ -314,6 +314,46 @@ class GitHubReviewTests(unittest.TestCase):
         self.assertEqual(summary["status"], "pending")
         self.assertEqual([item["effective"] for item in summary["check_runs"]], [False, True])
 
+    def test_same_check_name_in_fork_and_upstream_remains_independent(self):
+        summary = github_review.check_summary(
+            [
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "started_at": "2026-12-22T10:00:00Z",
+                    "app": {"id": 1},
+                    "source_repository": "liuppx/marketplace",
+                },
+                {
+                    "name": "check",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-22T11:00:00Z",
+                    "app": {"id": 1},
+                    "source_repository": "yeying-community/marketplace",
+                },
+            ],
+            [
+                {
+                    "context": "ci/build",
+                    "state": "failure",
+                    "updated_at": "2026-12-22T10:00:00Z",
+                    "source_repository": "liuppx/marketplace",
+                },
+                {
+                    "context": "ci/build",
+                    "state": "success",
+                    "updated_at": "2026-12-22T11:00:00Z",
+                    "source_repository": "yeying-community/marketplace",
+                },
+            ],
+            [],
+        )
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual([item["effective"] for item in summary["check_runs"]], [True, True])
+        self.assertEqual([item["effective"] for item in summary["commit_statuses"]], [True, True])
+
     def test_preflight_report_binds_current_diff_and_blocks_dirty_or_stale_input(self):
         head = "a" * 40
         base = "b" * 40

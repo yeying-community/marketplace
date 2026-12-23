@@ -570,12 +570,12 @@ def check_summary(check_runs: list[dict[str, Any]], statuses: list[dict[str, Any
 
     effective_runs = newest_by_key(
         check_runs,
-        lambda item: f"{(item.get('app') or {}).get('id') or (item.get('app') or {}).get('slug') or 'unknown'}:{item.get('name') or 'unknown'}",
+        lambda item: f"{item.get('source_repository') or 'unknown'}:{(item.get('app') or {}).get('id') or (item.get('app') or {}).get('slug') or 'unknown'}:{item.get('name') or 'unknown'}",
         ("started_at", "completed_at", "created_at"),
     )
     effective_statuses = newest_by_key(
         statuses,
-        lambda item: item.get("context"),
+        lambda item: f"{item.get('source_repository') or 'unknown'}:{item.get('context') or 'unknown'}",
         ("updated_at", "created_at"),
     )
     run_states = [str(item.get("status") or "").lower() for item in effective_runs]

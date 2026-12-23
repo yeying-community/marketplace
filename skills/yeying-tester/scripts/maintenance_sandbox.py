@@ -28,7 +28,7 @@ def agent_failure(error, log):
     with log.open("rb") as stream:
         stream.seek(max(0, log.stat().st_size - 65536))
         tail = stream.read(65536).decode("utf-8", errors="replace").lower()
-    if any(term in tail for term in ("没有有效权益", "额度已用尽", "insufficient_quota", "quota exhausted", "billing_hard_limit")):
+    if any(term in tail for term in ("没有有效权益", "额度已用尽", "消费限额已用尽", "api token 消费限额", "insufficient_quota", "quota exhausted", "billing_hard_limit")):
         return AgentFailure("model-entitlement", "The configured model account has no usable entitlement or quota.", error.returncode)
     if any(term in tail for term in ("401 unauthorized", "invalid_api_key", "authentication_error")):
         return AgentFailure("model-authentication", "The configured model authentication was rejected.", error.returncode)
@@ -147,8 +147,14 @@ def run_agent(config, workspace, private, repositories, phase, prompt, timeout, 
         prepare_agent_home(config, home)
         output = workspace / "output" / (phase + ".json")
         output.parent.mkdir(mode=0o700, exist_ok=True)
+        # The controller already places Codex inside the outer bubblewrap
+        # filesystem and capability boundary. Asking Codex to create a second
+        # Linux user namespace here fails on hosts that disallow nested uid
+        # mappings, producing a misleading `setting up uid map` blocker. Keep
+        # the outer boundary authoritative and disable only the inner Codex
+        # sandbox.
         argv = [config["command"], "exec", "--ephemeral", "--ignore-rules", "--skip-git-repo-check",
-                "--json", "--sandbox", "workspace-write" if phase == "repair" else "read-only",
+                "--json", "--sandbox", "danger-full-access",
                 "--output-schema", "/skill/references/maintenance-result.schema.json",
                 "--output-last-message", "/workspace/output/" + output.name, "-"]
         # The CLI writes its own final-response file, so only output/ is writable in analysis mode.

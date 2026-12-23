@@ -212,13 +212,17 @@ Fine-grained PAT：
 
 ## GitHub Actions 只读集成
 
-仓库中的 `.github/workflows/yeying-github-pr-status.yml` 是只读状态采集示例。它使用 `pull_request_target`，从 base 仓库默认分支检出可信的 Skill 代码，并根据 PR 事件配置 `origin` 和 `upstream`。Workflow 使用 Actions 的 `github.token` 生成临时配置文件，然后执行 `github_review.py pr-status` 并上传 JSON Artifact。
+仓库中的 `.github/workflows/yeying-github-pr-status.yml` 是只读状态采集示例。PR 专用的 `PR Check` Workflow 完成后，`workflow_run` 会从 base 仓库默认分支检出可信的 Skill 代码。自动运行从已完成的 PR Check 读取 Fork 仓库，并让 `github_review.py pr-status` 查找当前 `origin/main` 到 `upstream/main` 的 PR。Workflow 也支持手动填写 PR 编号和 head 仓库 `owner/name`。它使用 Actions 的 `github.token` 生成临时配置文件，运行状态读取命令并上传 JSON Artifact。单独的 `Main Check` Workflow 负责 `main` 推送验证，不触发 PR 状态采集。
 
-该 Workflow 只授予 `contents`、`pull-requests`、`issues`、`checks` 和 `statuses` 的 read 权限。不要在 `pull_request_target` 中检出或执行 PR head 的代码。Workflow 不回复评论、提交 review、更新 PR、推送或合并。
+该 Workflow 只授予 `contents`、`pull-requests`、`issues`、`checks` 和 `statuses` 的 read 权限。它不会检出或执行 PR head 的代码，也不会回复评论、提交 review、更新 PR、推送或合并。
 
 公开跨 Fork PR 通常可以使用内置 `github.token`。私有 Fork 如果需要额外凭证，应将 PAT 或 GitHub App user token 存入 Actions Secret，并保持 Workflow 只运行 base 分支中的可信脚本。Token 需要能够读取社区仓库和 PR head Fork 的 checks 与 commit statuses。权限不足时报告会标记为不完整。
 
-Workflow 生成的报告是单次 Artifact。它不等同于本地反馈 tracker，也不改变仓库 ruleset 或必需检查策略。采集 Workflow 在自身仍执行时，报告可能显示该 Workflow 的 check 为 `pending`。
+Workflow 生成的报告是单次 Artifact。它不等同于本地反馈 tracker，也不改变仓库 ruleset 或必需检查策略。由于采集任务在 `PR Check` 完成后运行，Marketplace 检查和 Skill 测试此时已结束。采集 Workflow 在自身仍执行时，报告可能显示它自己的 check 为 `pending`。
+
+Workflow 也提供手动运行入口。使用 Actions 页面填写正整数 PR 编号和 PR head 仓库 `owner/name`，例如 `28` 和 `liuppx/marketplace`。脚本会再次验证 head/base 仓库和分支是否匹配，不匹配时会失败。
+
+`.github/workflows/check.yml` 安装 Python 3.12 并运行 `python3 -m unittest discover -s skills/yeying-github/tests -v`。这样 PR 和 `main` 推送都会验证 Skill 脚本测试，以及原有的 Marketplace 构建。
 
 ## 安全规则
 

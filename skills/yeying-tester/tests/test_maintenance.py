@@ -428,6 +428,14 @@ class ProcessTests(TemporaryTests):
         self.assertEqual(failure.code, "model-entitlement")
         self.assertNotIn("never-copy-this", str(failure))
 
+    def test_provider_quota_messages_in_chinese_are_classified_as_entitlement(self):
+        log = self.root / "analysis-quota.log"
+        log.write_text("403 Forbidden API Token 消费限额已用尽 credential=never-copy-this")
+        failure = agent_failure(ProcessFailure("Process returned exit code 1.", 1), log)
+        self.assertIsInstance(failure, AgentFailure)
+        self.assertEqual(failure.code, "model-entitlement")
+        self.assertNotIn("never-copy-this", str(failure))
+
     def test_git_preparation_consumes_the_remaining_cycle_budget(self):
         token = maintenance.CYCLE_DEADLINE.set(time.monotonic() - 1)
         try:
