@@ -65,4 +65,18 @@ python3 scripts/project_api.py projects
 - [API 与认证](references/api.md)
 - [本地 Agent 执行接口](references/execution-api.md)
 
-将本机测试、构建或部署命令交给 Project 运行时，使用执行接口中记录的 `project_execution_supervisor.py`。任务暂停、修订变化或控制面连续不可用时，它会停止受监督的进程 session，并且不会自动重跑遗留命令。
+需要监督本机已获准的命令时，使用执行接口中记录的 `project_execution_supervisor.py`，命令仍在本地执行。任务暂停、修订变化、到达单调截止、用量失效或控制面持续不可用时，它会停止自己创建的进程 session，并保留停止回执。重启先清理旧进程，不会自动重跑命令。
+
+## 读取审核摘要和安排跟进
+
+`execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。`execution-review --task-id 123` 只发一次读取请求，返回当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。
+
+有权限的常规令牌可用 `execution-follow-up` 指派跟进，传入任务修订、跟进版本、跟进人、原因、下一步、复查时间与恢复条件。只记录待办。实际审批、修改人工跟进和结束跟进都在网页处理。版本冲突时先回读，参数见[执行接口](references/execution-api.md)。
+
+## 执行预算与本机停止
+
+任务可设置累计授权秒数、运行请求次数、Token 和微美元费用上限，默认均未设置。预算累计全部历史运行，修订、暂停恢复、重开或重新执行不清零。未知用量保持未知，客户端报告费用未经供应商账单核验。扩大或移除已有上限由实际用户在网页确认。
+
+`execution-plan --proposal-file` 提交带理由的执行约定。预算运行领取使用 `--supervised`，Token 或费用预算还需对应的 `--usage-metric` 以及宿主提供的私有累计用量文件。`final=true` 仅表达最终结算，不能用作运行心跳。监督器先停止本机进程，再保存和上传回执，失败后用 `execution-observe --retry` 重试。
+
+独立观察凭据允许在原授权撤销后补交有限用量和停止反馈，不能恢复旧运行或批准任务。通用监督器的宿主原生中断标为不可用，脱离 session 的进程与远端作业需独立处理。同版本整页交互、真实模型中断和供应商费用仍需各自验收。文件格式、最终用量和升级顺序见[本地执行接口](references/execution-api.md)。

@@ -29,6 +29,8 @@ from project_agent_context import (
     primary_model,
 )
 from project_config import ConfigError, load as load_project_config
+import project_execution_observation as execution_observation
+import project_review
 
 
 class ProjectApiError(RuntimeError):
@@ -198,10 +200,12 @@ def request_api(
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise ProjectApiError(f"HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, UnicodeError, json.JSONDecodeError) as exc:
         raise ProjectApiError(f"请求 Project 失败: {exc}") from exc
 
-    if payload.get("ret") != 1:
+    if not isinstance(payload, dict) or type(payload.get("ret")) is not int:
+        raise ProjectApiError("Project API 返回的响应信封格式无效")
+    if payload["ret"] != 1:
         raise ProjectApiError(
             str(payload.get("msg") or "Project API 返回失败"),
             server_rejected=payload.get("ret") == 0,
@@ -346,6 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     completed.add_argument("--not-completed", action="store_false", dest="completed")
     status.set_defaults(completed=None)
 
+    project_review.add_commands(subparsers)
+
     execution_one = subparsers.add_parser("execution-one", help="以 Agent 执行令牌读取任务与执行上下文")
     execution_one.add_argument("--task-id", type=int, required=True)
 
@@ -353,12 +359,19 @@ def build_parser() -> argparse.ArgumentParser:
     execution_request.add_argument("--task-id", type=int, required=True)
     execution_request.add_argument("--revision", type=int, required=True)
 
+    execution_plan = subparsers.add_parser("execution-plan", help="提交任务执行约定，扩大预算仍需实际用户")
+    execution_plan.add_argument("--task-id", type=int, required=True)
+    execution_plan.add_argument("--revision", type=int, required=True)
+    execution_plan.add_argument("--proposal-file", type=Path, required=True)
+
     execution_claim = subparsers.add_parser("execution-claim", help="以受限 Agent 令牌领取执行请求")
     execution_claim.add_argument("--task-id", type=int, required=True)
     execution_claim.add_argument("--run-id", type=int, required=True)
     execution_claim.add_argument("--state", type=Path, help="运行密钥状态文件，默认 .project/run-<run-id>.json")
     execution_claim.add_argument("--session-id", help="客户端公开的原生会话 ID")
     execution_claim.add_argument("--archive-url", help="已发布的脱敏执行归档链接")
+    execution_claim.add_argument("--supervised", action="store_true", help="声明使用截止时间与停止回执监督器")
+    execution_claim.add_argument("--usage-metric", action="append", choices=execution_observation.METRICS, default=[], help="宿主能够读取的累计用量指标，可重复")
     add_agent_arguments(execution_claim, include_source_tool=True, source_tool_required=True)
 
     execution_report = subparsers.add_parser("execution-report", help="回报 Agent 运行状态")
@@ -367,6 +380,14 @@ def build_parser() -> argparse.ArgumentParser:
     execution_report.add_argument("--status", choices=("running", "waiting", "succeeded", "failed"), required=True)
     execution_report.add_argument("--summary", required=True)
     execution_report.add_argument("--state", type=Path, help="默认使用 .project/run-<run-id>.json")
+
+    execution_observe = subparsers.add_parser("execution-observe", help="上传累计用量与停止回执，或重试本地待发送内容")
+    execution_observe.add_argument("--task-id", type=int, required=True)
+    execution_observe.add_argument("--run-id", type=int, required=True)
+    execution_observe.add_argument("--state", type=Path)
+    execution_observe.add_argument("--usage-file", type=Path, help="绑定当前任务与运行的私有累计用量 JSON")
+    execution_observe.add_argument("--stop-file", type=Path, help="只包含停止回执字段的私有 JSON")
+    execution_observe.add_argument("--retry", action="store_true", help="只重发原有待发送内容")
 
     execution_target = subparsers.add_parser("execution-target", help="关联任务的目标提交和 PR")
     execution_target.add_argument("--task-id", type=int, required=True)
@@ -439,6 +460,33 @@ def execution_state_path(run_id: int, explicit: Path | None = None) -> Path:
     return explicit or (Path.cwd() / ".project" / f"run-{run_id}.json")
 
 
+def validate_execution_binding(state: dict[str, Any], task_id: int, run_id: int) -> None:
+    if (type(state.get("task_id")) is not int or state["task_id"] != task_id
+            or type(state.get("run_id")) is not int or state["run_id"] != run_id):
+        raise ProjectApiError("运行状态文件与指定任务或运行 ID 不匹配")
+
+
+def validate_claim_response(result: Any, task_id: int, run_id: int) -> None:
+    if not isinstance(result, dict) or not isinstance(result.get("run"), dict):
+        raise ProjectApiError("Project 未返回有效的运行数据")
+    run = result["run"]
+    if (type(run.get("id")) is not int or run["id"] != run_id
+            or ("task_id" in run and (type(run["task_id"]) is not int or run["task_id"] != task_id))):
+        raise ProjectApiError("Project 领取响应与指定任务或运行 ID 不匹配")
+    for field in ("run_secret", "observation_secret"):
+        if (field == "run_secret" or field in result) and (
+                not isinstance(result.get(field), str) or not 1 <= len(result[field]) <= 256):
+            raise ProjectApiError("Project 未返回有效的运行密钥或观察凭据")
+    capabilities = run.get("capabilities", {})
+    if not isinstance(capabilities, dict) or not isinstance(capabilities.get("budget", {}), dict):
+        raise ProjectApiError("Project 返回的运行能力格式无效")
+    if "observation_sequence" in run and (type(run["observation_sequence"]) is not int
+            or not 0 <= run["observation_sequence"] <= 4_294_967_295):
+        raise ProjectApiError("Project 返回的观察序号格式无效")
+    if capabilities.get("budget", {}).get("enabled") and not result.get("observation_secret"):
+        raise ProjectApiError("启用预算的运行没有返回观察凭据，拒绝无监督执行")
+
+
 def write_execution_state(path: Path, state: dict[str, Any]) -> None:
     if path.is_symlink():
         raise ProjectApiError("运行密钥状态文件不能是符号链接")
@@ -473,10 +521,37 @@ def read_execution_state(path: Path) -> dict[str, Any]:
     return state
 
 
+def acquire_execution_lock(state_path: Path) -> int:
+    import fcntl
+
+    lock_path = state_path.with_name(state_path.name + ".supervisor.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if lock_path.is_symlink():
+        raise ProjectApiError("执行状态锁文件不能是符号链接")
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise ProjectApiError("执行状态锁必须是属于当前用户的普通文件")
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(descriptor)
+        raise ProjectApiError("该运行已有监督器或状态写入命令在工作，请在结束后重试") from exc
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    state: dict[str, Any] = {}
+    lock_descriptor = None
     try:
         config = load_config(args.config)
+        if args.command in {"execution-claim", "execution-report", "execution-observe"}:
+            lock_descriptor = acquire_execution_lock(execution_state_path(args.run_id, args.state))
         if args.command == "projects":
             data = request_api(config, "GET", "/api/project/lists", {"getstatistics": "no"})
         elif args.command == "tasks":
@@ -563,6 +638,21 @@ def main() -> int:
             if len(params) == 1:
                 raise ProjectApiError("status 需要 --flow-item-id、--completed 或 --not-completed")
             data = request_api(config, "POST", "/api/project/task/update", params)
+        elif args.command == "execution-inbox":
+            response = request_api(config, "GET", "/api/project/execution/workbench", {
+                "project_id": project_review.positive(args.project_id), "filter": args.filter,
+                "page": project_review.positive(args.page),
+            })
+            data = project_review.inbox_view(response, args.project_id)
+        elif args.command == "execution-review":
+            response = request_api(config, "GET", "/api/project/execution/one", {
+                "task_id": project_review.positive(args.task_id), "view": "review",
+            }, profile=args.profile)
+            data = project_review.review_view(response, args.task_id)
+        elif args.command == "execution-follow-up":
+            payload = project_review.follow_up_request(args)
+            response = request_api(config, "POST", "/api/project/execution/followup", payload)
+            data = project_review.follow_up_result(response, payload)
         elif args.command == "execution-one":
             task = request_api(config, "GET", "/api/project/task/one", {"task_id": args.task_id}, profile="agent")
             content = request_api(config, "GET", "/api/project/task/content", {"task_id": args.task_id}, profile="agent")
@@ -581,18 +671,40 @@ def main() -> int:
             data = request_api(config, "POST", "/api/project/execution/request", {
                 "task_id": args.task_id, "revision": args.revision,
             })
+        elif args.command == "execution-plan":
+            try:
+                proposal = json.loads(args.proposal_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise ProjectApiError("执行约定文件必须是有效的 UTF-8 JSON 对象") from exc
+            if not isinstance(proposal, dict):
+                raise ProjectApiError("执行约定文件必须是 JSON 对象")
+            data = request_api(config, "POST", "/api/project/execution/plan", {
+                "task_id": args.task_id, "revision": args.revision, "proposal": proposal,
+            })
         elif args.command == "execution-claim":
             state_path = execution_state_path(args.run_id, args.state)
+            if args.usage_metric and not args.supervised:
+                raise ProjectApiError("声明用量能力时必须同时指定 --supervised")
+            requested_control = {"version": 1, "deadline": True, "stop_receipts": True,
+                                 "usage_metrics": sorted(set(args.usage_metric))} if args.supervised else {}
             if state_path.is_symlink():
                 raise ProjectApiError("运行密钥状态文件不能是符号链接")
             if state_path.exists():
                 state = read_execution_state(state_path)
-                if int(state.get("task_id", 0)) != args.task_id or int(state.get("run_id", 0)) != args.run_id:
-                    raise ProjectApiError("运行状态文件与指定任务或运行 ID 不匹配")
+                validate_execution_binding(state, args.task_id, args.run_id)
                 claim_id = state.get("claim_request_id")
                 identity = state.get("identity")
+                control = state.get("control", {})
                 if not isinstance(claim_id, str) or not claim_id or not isinstance(identity, dict):
                     raise ProjectApiError("运行状态文件缺少领取恢复信息，不能安全重试")
+                if args.supervised and requested_control != control:
+                    if state.get("claim_rejected") is not True or state.get("run_secret"):
+                        raise ProjectApiError("领取结果尚未明确或已经成功，不能修改原控制能力，请使用原参数恢复")
+                    control = state["control"] = requested_control
+                if state.pop("claim_rejected", False):
+                    # Persist corrected capabilities and clear the rejection before
+                    # another request can have an uncertain outcome.
+                    write_execution_state(state_path, state)
             else:
                 context = context_from_args(args, missing_reason="执行客户端未提供可核实的模型标识")
                 identity = {
@@ -604,29 +716,61 @@ def main() -> int:
                 }
                 identity = {key: value for key, value in identity.items() if value is not None}
                 claim_id = uuid.uuid4().hex
+                control = requested_control
                 state = {
                     "task_id": args.task_id,
                     "run_id": args.run_id,
                     "claim_request_id": claim_id,
                     "identity": identity,
+                    "control": control,
                     "claim_started_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 }
                 # Persist the idempotency key before the server claims the run.
                 write_execution_state(state_path, state)
-            result = request_api(config, "POST", "/api/project/execution/claim", {
-                "task_id": args.task_id, "run_id": args.run_id, "identity": identity, "claim_id": claim_id,
-            }, profile="agent")
-            if not isinstance(result, dict) or not isinstance(result.get("run"), dict) or not result.get("run_secret"):
-                raise ProjectApiError("Project 未返回有效的运行密钥")
+            try:
+                result = request_api(config, "POST", "/api/project/execution/claim", {
+                    "task_id": args.task_id, "run_id": args.run_id, "identity": identity, "claim_id": claim_id,
+                    "control": control,
+                }, profile="agent")
+            except ProjectApiError as exc:
+                if exc.server_rejected and not state.get("run_secret"):
+                    state["claim_rejected"] = True
+                    write_execution_state(state_path, state)
+                raise
+            validate_claim_response(result, args.task_id, args.run_id)
             state["run_secret"] = result["run_secret"]
+            if result.get("observation_secret"):
+                state["observation_secret"] = result["observation_secret"]
+                state["observation_expires_at"] = result.get("observation_expires_at")
+                state.setdefault("observation_sequence", result["run"].get("observation_sequence", 0))
+            state["run"] = result["run"]
             state["claimed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             write_execution_state(state_path, state)
-            data = {"run": result["run"], "state_file": str(state_path), "secret_saved": True}
+            data = {"run": result["run"], "state_file": str(state_path), "secret_saved": True,
+                    "observation_secret_saved": bool(state.get("observation_secret"))}
+        elif args.command == "execution-observe":
+            state_path = execution_state_path(args.run_id, args.state)
+            state = read_execution_state(state_path)
+            validate_execution_binding(state, args.task_id, args.run_id)
+            if args.retry and (args.usage_file or args.stop_file):
+                raise ProjectApiError("--retry 只能重发已持久化内容，不能附带新的用量或停止回执")
+            if not args.retry:
+                if not args.usage_file and not args.stop_file:
+                    raise ProjectApiError("需要 --usage-file、--stop-file 或 --retry")
+                monitor = execution_observation.UsageMonitor(args.usage_file, args.task_id, args.run_id,
+                    timeout=30, previous=state.get("observation_local_usage"))
+                usage = monitor.sample()
+                if monitor.final and usage is not None:
+                    usage = {metric: usage.get(metric) for metric in execution_observation.METRICS}
+                stop = execution_observation.read_private_json(args.stop_file)[0] if args.stop_file else None
+                execution_observation.queue_observation(state_path, state, usage=usage, stop=stop, usage_final=monitor.final)
+            results = execution_observation.flush_observations(config, state_path, state)
+            data = {"run_id": args.run_id, "observation_sequence": state.get("observation_sequence", 0),
+                    "pending": len(state.get("observation_outbox") or []), "uploaded": len(results)}
         elif args.command == "execution-report":
             state_path = execution_state_path(args.run_id, args.state)
             state = read_execution_state(state_path)
-            if int(state.get("task_id", 0)) != args.task_id or int(state.get("run_id", 0)) != args.run_id:
-                raise ProjectApiError("运行状态文件与指定任务或运行 ID 不匹配")
+            validate_execution_binding(state, args.task_id, args.run_id)
             secret = state.get("run_secret")
             if not isinstance(secret, str) or not secret:
                 raise ProjectApiError("运行密钥已清除，不能继续回报")
@@ -654,9 +798,8 @@ def main() -> int:
                     # A rejected event key cannot recover a report. A run key
                     # remains useful for correcting non-terminal report errors.
                     rejection_message = str(exc)
-                    if secret in rejection_message:
-                        rejection_message = rejection_message.replace(secret, "[redacted]")
-                        exc.args = (rejection_message,)
+                    rejection_message = execution_observation.redact(rejection_message, state)
+                    exc.args = (rejection_message,)
                     state.pop("pending_report", None)
                     terminal_rejection = any(
                         reason in rejection_message for reason in TERMINAL_EXECUTION_REPORT_REJECTIONS
@@ -732,9 +875,12 @@ def main() -> int:
             data = request_api(config, "GET", "/api/file/move", {"ids": args.ids, "pid": args.pid})
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
-    except (ProjectApiError, OSError) as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+    except (ProjectApiError, project_review.ReviewError, execution_observation.ObservationError, OSError) as exc:
+        print(f"错误 {execution_observation.redact(exc, state)}", file=sys.stderr)
         return 1
+    finally:
+        if lock_descriptor is not None:
+            os.close(lock_descriptor)
 
 
 if __name__ == "__main__":

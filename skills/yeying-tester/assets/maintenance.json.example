@@ -3,6 +3,16 @@
   "mode": "analyze",
   "tester_config": "~/.config/yeying/tester.json",
   "state_dir": "~/.local/state/yeying/tester-maintenance",
+  "test_lock_file": "/run/lock/yeying-tester-full.lock",
+  "private_report_root": "/data/test-results-private",
+  "local_source": {
+    "tester_home": "/opt/deploy/tester",
+    "node_home": "/opt/node-v24",
+    "source_root": "~/code",
+    "runtime": "/data/test-results-private/control/local-source",
+    "env_file": "/opt/deploy/tester/.env.local",
+    "trusted_node_checks": false
+  },
   "source_repositories": {
     "tester": "~/code/tester",
     "node": "~/code/node",
@@ -12,16 +22,17 @@
   },
   "fork_owner": "your-github-account",
   "projects": {
-    "node": {"repositories": ["tester", "node"], "writable_repositories": ["tester", "node"], "checks": []},
-    "router": {"repositories": ["tester", "router", "node"], "writable_repositories": ["tester", "router"], "checks": []},
-    "wallet": {"repositories": ["tester", "wallet", "node", "router", "warehouse"], "writable_repositories": ["tester", "wallet"], "checks": []},
-    "warehouse": {"repositories": ["tester", "warehouse"], "writable_repositories": ["tester", "warehouse"], "checks": []}
+    "node": {"repositories": ["tester", "node"], "writable_repositories": ["tester", "node"], "checks": [{"kind": "e2e", "runner": "local-source", "timeout_seconds": 2700}]},
+    "router": {"repositories": ["tester", "router", "node"], "writable_repositories": ["tester", "router"], "checks": [{"kind": "e2e", "runner": "local-source", "timeout_seconds": 2700}]},
+    "wallet": {"repositories": ["tester", "wallet", "node", "router", "warehouse"], "writable_repositories": ["tester", "wallet"], "checks": [{"kind": "e2e", "runner": "local-source", "timeout_seconds": 2700}]},
+    "warehouse": {"repositories": ["tester", "warehouse"], "writable_repositories": ["tester", "warehouse"], "checks": [{"kind": "e2e", "runner": "local-source", "timeout_seconds": 2700}]}
   },
   "limits": {
     "history_limit": 10,
     "failure_projects_per_run": 1,
     "agent_seconds": 900,
     "cycle_seconds": 3600,
+    "verification_wait_seconds": 600,
     "retry_seconds": 21600,
     "coverage_interval_seconds": 604800,
     "pr_recheck_seconds": 86400,
@@ -37,5 +48,12 @@
     "enabled": false,
     "github_skill": "~/.codex/skills/yeying-github",
     "github_config": "~/.yeying/skills/github/config.toml"
+  },
+  "notifications": {
+    "enabled": false,
+    "feishu_config": "/data/test-results-private/feishu.env",
+    "deployer_common": "~/code/deployer/operator/feishu-notify/common.sh",
+    "scene": "default_notify",
+    "prefix": "[Tester维护]"
   }
 }

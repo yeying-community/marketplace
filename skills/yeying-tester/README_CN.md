@@ -26,6 +26,7 @@
 ```bash
 python3 scripts/maintenance.py doctor
 python3 scripts/maintenance.py run --collect-only
+python3 scripts/maintenance.py verify-project warehouse
 python3 scripts/maintenance.py run --project router
 python3 scripts/maintenance.py status
 ```
@@ -33,5 +34,7 @@ python3 scripts/maintenance.py status
 命令单次执行后退出，不安装或启用调度器。默认只分析。源码修复与 GitHub 交付需要显式配置、新鲜且通过的真实服务 E2E 证据，以及独立的 `yeying-github` 凭证。模型不接收 Tester Token 或 GitHub 凭证，已有源码工作区与生产部署保持原样。
 
 失败导出通过新增 `/failures` 分析接口读取。旧版 Tester 可以显式配置本机 `published_report_root`，兼容读取已脱敏的项目 CSV。导出缺失时保留证据不可用状态，不读取私有原始日志作为替代。`projects.<name>.repositories` 声明完整依赖，`writable_repositories` 声明允许修复的仓库。依赖仓库或共享 Tester 代码发生变更时，必须为受影响项目提供新鲜真实 E2E 验证。
+
+`verify-project` 独立验收社区 main 的整个项目，不调用模型或发布 PR。源码验收需要批次锁、已安装的 Tester、随包浏览器、Node 和对应中间件。配置就绪后仍需实跑。Node 的临时数据库断连及真实机器人投递需要按维护手册显式启用。
 
 执行 `python3 -m unittest discover -s tests -v` 验证维护控制器。这些框架测试不能代替社区产品真实 E2E。[开源方法来源](references/upstream-methods.md)保存了参考版本和适用边界。

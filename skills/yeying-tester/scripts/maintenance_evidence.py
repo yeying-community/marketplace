@@ -112,6 +112,29 @@ def coverage_observations(project, detail):
     }
 
 
+def preflight_service(root, project, latest):
+    """Extract only a known service identifier, never forward private log lines."""
+    if not root or not latest or latest.get("stage") != "preflight-services":
+        return None
+    run, scope = latest.get("run", ""), latest.get("scope")
+    if not RUN.fullmatch(run) or not SLUG.fullmatch(project) or scope not in (project, "__full__"):
+        return None
+    base = Path(root)
+    directory = base if scope == "__full__" else base / "projects" / project
+    log = directory / run / "test.log"
+    try:
+        if log.resolve() != log.absolute() or not log.is_file():
+            return None
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 8192))
+            tail = stream.read(8192).decode(errors="replace")
+    except (OSError, RuntimeError):
+        return None
+    matches = re.findall(r"^Local-source service manager failed: [^\n]*; see [^\n]*/logs/([a-z][a-z0-9-]*)\.log\s*$",
+                         tail, re.MULTILINE)
+    return matches[-1] if matches else None
+
+
 class Collector:
     def __init__(self, config, api=None, remaining=None):
         self.config = config
@@ -134,18 +157,21 @@ class Collector:
             previous = next((record for record in records if record.get("counts") is not None), None)
             executed = latest if latest and latest.get("cases") else self.detail(path, previous) if previous else None
             failures = {"available": False, "source": "unavailable", "items": [], "truncated": False}
-            if latest and latest.get("cases"):
-                suffix = "/runs/" + latest["scope"] + "/" + quote(latest["run"], safe="") + "/failures"
+            # A failed startup must not erase the last case-level diagnostics.
+            if executed and executed.get("cases"):
+                suffix = "/runs/" + executed["scope"] + "/" + quote(executed["run"], safe="") + "/failures"
                 try:
                     failures = self.api(path + suffix)
                 except HTTPError as error:
                     if error.code != 404:
                         raise
                     failures = local_published_failures(self.config.get("published_report_root"), name,
-                                                        latest["scope"], latest["run"])
+                                                        executed["scope"], executed["run"])
+                failures = {**failures, "scope": executed["scope"], "run": executed["run"]}
             packet["projects"][name] = {
                 "definition": definition, "history": history, "latest": latest,
                 "last_executed": executed, "failures": failures,
+                "preflight_service": preflight_service(self.config.get("private_report_root"), name, latest),
                 "coverage": coverage_observations(definition, executed),
             }
         _, token = tester.connection_settings(self.config["tester_config"])
@@ -180,6 +206,7 @@ def select_work(packet, state, config, now=None):
         blocked = latest.get("counts") is None
         cases = [{key: case.get(key) for key in ("id", "case_ids", "file", "outcome")}
                  for case in latest.get("cases", []) if case.get("outcome") in ATTENTION]
+        shared = blocked and latest["scope"] == "__full__"
         config_snapshot = latest.get("config", {})
         identity = {"project": "__full__" if blocked and latest["scope"] == "__full__" else name,
                     "mode": latest.get("mode"), "stage": latest.get("stage"), "cases": cases,
@@ -188,6 +215,9 @@ def select_work(packet, state, config, now=None):
                     "failure_messages": [item.get("message") for item in value["failures"].get("items", [])]}
         if blocked:
             identity["run"] = latest["run"]
+        if shared:
+            # Project-specific historical failures do not identify this startup.
+            identity = {"scope": "__full__", "stage": latest["stage"], "run": latest["run"]}
         fingerprint = digest(identity)
         prior = state.get("work", {}).get(fingerprint, {})
         cooldown = config["limits"]["pr_recheck_seconds"] if prior.get("status") == "published" else config["limits"]["retry_seconds"]
@@ -197,8 +227,15 @@ def select_work(packet, state, config, now=None):
                            "initial_classification": "environment" if blocked else "unresolved",
                            "evidence": value})
     # The same full-suite preflight failure is one investigation, shared by all selected products.
-    candidates = list({item["fingerprint"]: item for item in reversed(candidates)}.values())
-    candidates.sort(key=lambda item: (item["initial_classification"] != "environment", item["project"]))
+    def owns_failure(item):
+        service = item["evidence"].get("preflight_service") or ""
+        return service == item["project"] or service.startswith(item["project"] + "-")
+
+    # Prefer the failing service owner over alphabetical project order.
+    candidates = list({item["fingerprint"]: item for item in sorted(reversed(candidates), key=owns_failure)}.values())
+    candidates.sort(key=lambda item: (item["initial_classification"] != "environment",
+                                      state.get("work", {}).get(item["fingerprint"], {}).get("checked_at", 0),
+                                      item["project"]))
     selected = candidates[:config["limits"]["failure_projects_per_run"]]
     selected_projects = {item["project"] for item in selected}
     coverage = []

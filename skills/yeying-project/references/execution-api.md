@@ -1,66 +1,183 @@
 # Project 本地 Agent 执行接口
 
-自动化任务使用 Project 服务端任务修订号、审核关卡和运行记录作为当前事实。本地 `.project/` 仅保存恢复所需的运行密钥和归档元数据。Project 负责授权与审计，不运行模型、shell、测试或部署命令。
+本文面向本地 Skill 与宿主适配器维护者。自动化任务的服务端修订号、关卡和运行记录是当前事实，本地 `.project/` 保存恢复所需的私有状态。Project 负责授权和审计，命令由本地监督器启动，测试和部署继续遵循当前仓库与用户的授权规则。预算接口以 [Project 预算与观察契约](https://github.com/yeying-community/project/blob/main/docs/openapi/任务执行预算与观察.md)为字段来源，部署前应核对服务端与 Skill 的匹配版本。
 
-## 凭据
+## 凭据与权限
 
-- `[project]` 是常规用户范围令牌，用于读取和维护任务、创建执行请求、关联 PR 和请求 GitHub 核验。它沿用签发用户的项目权限。
-- `[agent]` 是单独创建并选择「Agent 执行」范围的令牌，只能读取任务和执行上下文、领取已有运行、回报运行状态。服务端会拒绝任务编辑、建运行、状态推进、评论和文件柜请求。
-- 两个令牌都绑定项目和签发用户。Agent 令牌还受项目成员、任务可见性及任务负责人权限检查。
-- Project 审批必须由网页登录的实际用户完成。AK/SK 请求本身按 Agent 身份处理，不能批准项目配置或交付关卡。
+- `[project]` 为常规用户范围令牌，用于任务维护、执行约定、创建请求、关联 PR 和请求 GitHub 核验，沿用签发用户的项目权限。
+- `[agent]` 为单独选择「Agent 执行」范围的令牌，可读取任务与执行详情、领取已有运行、回报状态和提交有限观察，不能编辑任务、建运行、推进任务、评论或访问文件柜。
+- 两类令牌都受签发用户、项目成员、任务可见性和相应操作权限限制。审批及扩大或移除已有预算只接受网页登录的实际用户，常规 AK/SK 也不能续额。
+- `run_secret` 用于限时状态回报，`observation_secret` 用于有限用量与停止回执，两者分别保存在本地状态文件，彼此不能替代。命令输出不包含密钥。
+
+## 先查工作台和审核摘要
+
+需要 Project 服务端已完成 2026-12-26 的跟进迁移及配套代码升级。未提供摘要的旧服务会返回明确错误，客户端不会自动退回到包含讨论、附件和完整历史的读取。可按实际需要显式运行旧版 `execution-one`。
+
+```bash
+python3 scripts/project_api.py execution-inbox --project-id 8 --filter waiting --page 1
+python3 scripts/project_api.py execution-review --task-id 123
+python3 scripts/project_api.py execution-review --task-id 123 --profile project
+```
+
+`execution-inbox` 使用常规项目令牌，限定一个项目，列出当前账号参与、待审或负责跟进的任务。每页最多 50 条，返回实际分类、页码、总数和 `last_page`。默认 `auto`，翻页时传回实际分类。输出保留当前关卡类型、确认人离开项目提示、跟进、逾期、失败证据类型与运行状态，不复制配置提案、运行身份和完整事件。
+
+`execution-review` 只发一次 GET。默认 `[agent]`，也可明确选择 `[project]`，鉴权失败不会换用更高权限重试。核对 `review.revision`、`head_sha`、`risk`、`acceptance`、`gates`、`missing`、`evidence` 和 `next_step`。遇到 `needs_reassignment` 时将改派建议交给负责人，失去权限的原确认人或跟进人无法继续处理。Agent 的 `report` 只反映本修订执行情况。预算的 `request_blockers` 约束新运行，最终验收以服务端的关卡和证据校验为准。所有 AK/SK 都不能代表人工审批。
+
+## 指派一条跟进
+
+先用常规令牌读取摘要并核对 `permissions.set_follow_up`。下列值只展示参数，实际采用服务器回读的版本号、可查看该任务的项目成员和未来时间。
+
+```bash
+python3 scripts/project_api.py execution-follow-up \
+  --task-id 123 --revision 4 --follow-up-version 0 --owner-id 7 \
+  --reason "缺少回归环境" --next-action "恢复环境后重新运行约定用例" \
+  --resume-when "当前提交的必需用例全部通过" --review-at "2030-01-02T14:00:00+08:00"
+python3 scripts/project_api.py execution-review --task-id 123 --profile project
+```
+
+跟进人、原因、下一步和恢复条件必填，三个文本字段分别最多 500 字。复查时间须包含秒与时区，由服务端判定未来时刻。成功时 `version` 增一，任务修订不变。再次更新或结束后版本不会归零。遇到响应丢失、版本冲突或回执不匹配先回读，确认同一内容是否已落库。出现 `stale` 时核对新目标，出现 `needs_reassignment` 时请负责人重新指派。暂停期间自动化写入被拒绝。人写的跟进只能由实际负责人修改，有权限的实际用户可以在网页记录处理结果。此命令只发送 `action=set`，不会审批、恢复、重新执行、自动到期处理或发评论。
 
 ## 执行顺序
 
-1. `execution-one --task-id` 通过 Agent 令牌读取任务详情、描述、工作流、附件、任务对话和自动化信息，包括任务修订号、当前执行、证据和缺失项。对话读取必须同时绑定匹配的 task ID 和 dialog ID。开始前需确认目标、验收条件和必需审核已由 Project 记录。
-2. `execution-request --task-id --revision` 使用 `[project]` 为当前修订号创建或复用一个限时运行。Project 可能因未满足门禁、任务已结束、自动化暂停或版本过期而拒绝。
-3. `execution-claim --task-id --run-id` 使用 `[agent]` 领取运行。skill 会先在 `.project/run-<run-id>.json` 或明确指定的状态文件中安全写入领取请求 ID，再发送请求。传入宿主提供的客户端名、模型 ID 和 session ID。模型没有由宿主公开时不要猜测，服务端会保留模型缺失原因。
-4. Project 返回的一次性 `run_secret` 写入上述状态文件，文件权限设为 `0600`。如果响应丢失或密钥无法落盘，重新执行相同的领取命令会读取已保存的请求 ID，并向 Project 取回同一密钥。命令输出不包含密钥。不要将状态文件提交 Git、上传附件或复制到任务评论。
-5. 用 `execution-report` 回报 `running`、`waiting`、`succeeded` 或 `failed`。发送前，skill 会把本次回报的幂等键写入权限为 `0600` 的状态文件。请求结果不确定时重试相同状态和摘要会复用该键，收到成功响应后会清除待处理键。之后再次提交内容相同的新回报会使用新键。`waiting` 保留运行密钥以便恢复，终态回报成功后清除本地密钥。
+1. `execution-one --task-id` 使用 Agent 令牌读取任务、正文、工作流、附件、匹配任务的对话及执行详情。先确认目标、验收、风险和必要人工决定，记录当前修订。
+2. 需要设置或收紧预算时，用常规令牌调用 `execution-plan --task-id --revision --proposal-file`。提案包含 `reason` 和 `budget`，其他约定字段继续由服务端校验。预算修改会增加修订、取消当前运行并重置交付关卡，之后重新读取。
+3. `execution-request --task-id --revision` 使用常规令牌创建或复用当前任务的有效运行。门禁、暂停、任务结束、修订过期、预算用尽或相关历史用量未知时会被拒绝。
+4. `execution-claim --task-id --run-id --supervised` 使用受限令牌领取。Token 或费用预算还需显式声明对应的 `--usage-metric total_tokens` 或 `--usage-metric cost_microusd`，可以重复该选项声明两项。只声明宿主确实能提供的能力。
+5. 监督器以同一个私有状态文件启动已经获准的前台命令，按截止、任务状态和有效用量停止。自然结束后用 `execution-report` 回报 `succeeded` 或 `failed`，执行成功仍需交付证据与人工验收。
+6. 停止回执或最终用量未上传成功时，保留原状态并使用 `execution-observe --retry`。宿主稍后取得最终累计用量时，用最终用量文件补交一次，不能改变已经确认退出的停止声明。
+7. 用常规令牌关联当前 SHA 与 PR，按需要调用 `execution-sync`。新提交使旧修订或旧 SHA 证据失效，不能由本地文件自行批准或完成任务。
 
-### 本机命令监督
+```bash
+python3 scripts/project_api.py execution-one --task-id 123
+python3 scripts/project_api.py execution-plan \
+  --task-id 123 --revision 4 --proposal-file execution-plan.json
+python3 scripts/project_api.py execution-request --task-id 123 --revision 5
+python3 scripts/project_api.py execution-claim \
+  --task-id 123 --run-id 456 --supervised --usage-metric total_tokens \
+  --source-tool codex --model "<host-model-id>" --session-id "<native-session-id>"
+```
 
-需要把本地测试、构建或部署命令绑定到运行生命周期时，使用监督器启动一个前台命令。它会为命令建立独立的 session，并把进程身份写入同一个运行状态文件。
+上述修订号和运行 ID 仅为示例，实际使用上一步响应。未公开模型或会话 ID 时保持缺失，不猜测。没有预算的旧流程可省略 `--supervised`，仍遵守原 TTL。预算启用后缺少截止、停止回执或对应指标能力的客户端会被服务端拒绝。
+
+## 预算提案与累计范围
+
+`execution-plan.json` 保存执行约定对象，示例如下。
+
+```json
+{
+  "reason": "负责人设定本轮任务执行额度",
+  "budget": {
+    "max_runtime_seconds": 1800,
+    "max_runs": 3,
+    "max_total_tokens": 100000,
+    "max_cost_microusd": null
+  }
+}
+```
+
+四项默认均为 `null`。省略字段保留原值，显式 `null` 移除上限。秒数为 1–2592000，次数为 1–1000，Token 和微美元为 1–1000000000000 的整数。一美元等于一百万微美元。字符串、布尔值、浮点数、溢出和未知字段均被拒绝。
+
+累计范围为任务的全部历史运行。正文修订、暂停恢复、重开和重新请求不清零，未领取即取消或过期也占一次运行请求。排队不计入授权秒数。服务端返回完整用量、已知部分、未知运行数、剩余额度和阻塞原因。缺失或未最终确认保持未知，不能用零补齐。扩大或移除已有额度由用户在网页确认并留下理由，CLI 无法代行。
+
+领取响应的 `capabilities.budget.run_limits` 是该运行可用的剩余秒数、Token 与微美元。截止取原 TTL 与任务剩余授权时间的较小值，时间包含时区，客户端结合 `server_time` 计算。服务端只约束准入和授权，客户端用量固定标为 `client_reported`、`billing_verified=false`，不能证明供应商账单或实际扣费已停止。
+
+## 私有状态与领取恢复
+
+领取前先将 `claim_id`、身份和能力声明写入 `.project/run-<run-id>.json`，也可用 `--state` 明确指定。状态文件权限为 `0600`，父目录应仅本人访问。响应丢失或领取密钥无法落盘时，使用原状态文件重试，服务端在运行仍有效时可返回同一组密钥。
+
+重试沿用原 `claim_id` 和身份。首次领取被服务端明确以 `ret=0` 拒绝、且本地尚无运行密钥时，客户端会先保存拒绝标记。补齐 `--supervised` 和对应 `--usage-metric` 后可使用原状态文件修正控制能力，仍复用原领取编号和身份。修正后的能力与清除拒绝标记先落盘，再发送请求。
+
+网络错误、HTTP 错误、响应丢失或领取已经成功时，不能改变已发送的能力。此时用原参数或省略能力选项重试，恢复原声明与密钥。修正后再次遇到不确定结果也遵守这一规则，不会沿用旧拒绝标记继续更改。不要删除原恢复文件或新建领取编号来绕过恢复。
+
+CLI 的领取、状态回报、观察上传和监督器使用同一个运行锁，避免并发覆盖。状态文件、用量文件和锁文件不应提交 Git、上传附件或粘贴到任务讨论。运行结束后普通密钥会清理，观察凭据仍保留至补交结束或窗口关闭。
+
+## 私有累计用量文件
+
+Token 或费用预算要求宿主适配器提供绑定当前任务和运行的文件。监督器不读取 Codex、Claude 私有目录，不推算价格，也不替宿主编造用量。示例仅表达文件结构。
+
+```json
+{
+  "task_id": 123,
+  "run_id": 456,
+  "usage": {"total_tokens": 12000, "cost_microusd": null},
+  "final": false
+}
+```
+
+- 文件必须由当前用户拥有、为普通文件、权限 `0600` 或更严格，最大 64 KiB，禁止符号链接、重复 JSON key 和未知字段。
+- 两项用量为本次运行累计非负整数或 `null`，已知值不能下降或改为未知，已出现指标不能删除。配置额度的指标必须已知，缺失便停止。
+- 适配器应原子替换文件并保持私有权限，避免半写入 JSON 被识别为失效。`final=false` 时需在 `--usage-timeout` 内持续刷新，默认 30 秒。初始旧文件、格式错误、超前时间戳或长期未更新都会阻止启动或停止命令。
+- `final=true` 表示宿主确认最终累计用量，可在进程退出后延迟补交。最终文件不能充当运行心跳，不能用于启动命令，运行中提前出现也会停止命令。它不表示供应商账单已核验。
+- 最终上传显式包含两项指标，未知项保持 `null`。服务端最终确认后仅允许同请求重试，不能随后改写最终值。
+
+## 本机命令监督
+
+监督器适用于 Unix 进程会话，使用下列命令启动已获准的前台工作。示例中的用量文件必须由当前宿主适配器提供。
 
 ```bash
 python3 scripts/project_execution_supervisor.py \
   --task-id 123 --run-id 456 --state .project/run-456.json \
   --poll-interval 5 --control-timeout 30 --stop-grace 5 \
+  --usage-file .project/usage-456.json --usage-timeout 30 \
   -- python3 -m unittest discover
 ```
 
-监督器每次轮询都用 Agent 令牌读取 Project 的暂停标记、任务修订号和运行状态。任务暂停、修订号变化、运行进入终态或控制面连续不可用达到 30 秒默认上限时，先发送 `SIGTERM`，宽限期后发送 `SIGKILL`，并把原因写入状态文件。每个运行有文件锁，已有监督器遗留的进程会先按已保存的 PID、session、启动时间和命令摘要停止，监督器不会自动重新执行命令。
+只设置时间或次数预算且不报告用量时，可以省略两个 `usage` 选项。前端构建、真实模型、测试运行和生产命令继续按当前仓库及用户授权执行，监督器不扩大权限。
 
-监督器只负责它创建的进程 session。命令自行脱离 session 或把工作转移到外部服务时，操作系统无法保证这些后台进程随 session 停止。监督器异常退出后，下一次使用同一状态文件会先执行恢复清理。停止成功还会回收直接子进程，避免宿主留下未回收的子进程。
+监督器为命令创建独立 session，并保存 PID、PGID、session、启动时间和命令摘要。任务暂停、修订变化、运行离开 `running`、到达固定截止、用量耗尽或失效、控制面持续不可用时，先 `SIGTERM`，宽限期后 `SIGKILL`。截止采用单调时钟，后续控制读取只能缩短。网络工作在独立线程执行，无法阻塞本地停止检查。
 
-Project 返回明确的业务拒绝（`ret=0`）时，客户端会把拒绝原因写入 `last_report_rejection` 并清除该回报的待处理键。若拒绝说明运行身份、任务版本或执行状态已失效，也会清除本地运行密钥。其他可修正的回报校验错误保留运行密钥，修正回报时会使用新事件键。拒绝文本如果意外包含运行密钥，会在错误输出和状态文件中脱敏。网络中断或 HTTP 失败会保留恢复信息，因为服务器是否完成处理尚不确定。
+停止后才保存结果并上传回执。监督器重启先验证并清理旧 session，以 `recovered_stopped` 结束，不自动重放命令。进程身份不匹配时拒绝发信号，启动意图存在但缺少可核验身份时也拒绝重放。它只管理自身创建且仍在该 session 的进程，脱离 session 的后台进程和外部服务需要独立清理。
 
-客户端先持久化领取请求 ID 或回报事件键，再发送对应请求。如果这一步落盘失败，请求不会发送到 Project。Project 已接受领取但运行密钥落盘失败时，重试会使用同一领取请求 ID 取回原密钥。Project 已接受回报但最终状态落盘失败时，重试会使用已保存的同一事件键，服务端按幂等规则处理。请保留状态文件及其父目录的当前用户访问权限，磁盘持续不可写时停止重试并先恢复本地存储。
-6. `succeeded` 仅表示 Agent 已完成本次执行，不代表任务已验收或关闭。随后使用常规用户令牌按需要关联目标 SHA 和 PR，等待 GitHub、Tester、Deployer 与人工关卡满足 Project 当前验收策略。
-7. PR 有新的提交时，刷新 Project 的目标 SHA，并通过 `execution-sync` 重新核验 GitHub。旧修订或旧 SHA 的通过证据不能用于当前任务。
+通用监督器将 `host_interrupt` 固定为 `unavailable`，尚未实现 Codex、Claude 原生会话取消。回执中的进程退出是客户端声明，Project 无法独立证明设备状态。远端请求已经发生的费用也可能晚于本机退出出现。
+
+## 观察、最终结算与重试
+
+监督器正常结束、达到预算或人工暂停后，会自动上传有限回执。普通写权限撤销后，原领取令牌与 `observation_secret` 可在运行截止后七天内提交观察。令牌撤销、过期、用户不可用、成员或任务操作权限失效仍会被拒绝，任务暂停或修订不会被回执恢复。
 
 ```bash
-python3 scripts/project_api.py execution-one --task-id 123
-python3 scripts/project_api.py execution-request --task-id 123 --revision 4
-python3 scripts/project_api.py execution-claim \
-  --task-id 123 --run-id 456 --source-tool codex \
-  --model "<host-model-id>" --session-id "<native-session-id>"
-python3 scripts/project_api.py execution-report \
-  --task-id 123 --run-id 456 --status waiting \
-  --summary "等待负责人确认兼容性方案"
+python3 scripts/project_api.py execution-observe \
+  --task-id 123 --run-id 456 --state .project/run-456.json --retry
+python3 scripts/project_api.py execution-observe \
+  --task-id 123 --run-id 456 --state .project/run-456.json \
+  --usage-file .project/usage-456-final.json
 ```
 
-默认运行密钥路径位于当前工作区 `.project/`。若用户指定其他状态目录，使用 `--state` 显式传入。任务修订号变化、运行过期、自动化暂停或令牌被禁用时，停止使用原运行并重新读取 Project。不要在本地文件中自行批准或完成任务。
+`--retry` 仅重发原队列，不能与新用量或停止文件组合。最终文件含 `final=true`，上传前必须已经确认退出或同时提供退出回执。需要由已验证的宿主适配器提供停止声明时，可传 `--stop-file`，文件仅包含下列字段并符合相同私有文件限制。
+
+```json
+{
+  "reason": "process_completed",
+  "host_interrupt": "unavailable",
+  "process_group_exited": true,
+  "exit_code": 0
+}
+```
+
+只提交实际取得的停止结果。允许的原因包含自然结束、暂停、修订变化、取消、过期、运行状态变化、三种额度触达、本机信号、断连、监督器重启或异常、用量不可用。精确名称以 Project 契约为准。
+
+观察先落盘再发送，最多保留两条。首条结果不确定时其序号和内容不变，后续未发送快照可合并。收到匹配运行 ID 与序号的响应并成功落盘后才移除。响应丢失、HTTP 失败或确认写盘失败均保留恢复信息。序号从 1 连续递增，同序号同内容幂等。
+
+确认 `process_group_exited=true` 后停止声明固定，仅可再补交一次最终累计用量，停止字段省略或与原值完全一致。最终确认后只能重试同请求。缺少的最终指标仍未知，可能继续阻止相关预算的新运行。自然结束回执不代替 `execution-report` 的终态，仍须在授权期限内回报。
+
+退出回执已经在本地待发送队列中时，即使上传结果尚未确认，也禁止重新启动命令。服务端已保存退出记录时，恢复领取密钥只能用于允许的终态或最终用量操作，监督器同样拒绝再次启动。监督器在创建子进程前接管中断信号，并在启动登记完成后处理待决停止。
+
+## 状态回报与明确拒绝
+
+`execution-report` 支持 `running`、`waiting`、`succeeded`、`failed`，发送前持久化事件幂等键，结果不确定时重用该键。`waiting` 保留有效运行密钥，终态成功后清除本地普通密钥。
+
+服务端明确 `ret=0` 时，保存有界拒绝原因并清除该回报键。运行身份、任务修订或状态已经失效时清除普通密钥，可修正的内容校验错误保留有效密钥，修正后使用新事件键。输出会脱敏本地两类运行密钥。网络和 HTTP 失败保留原键，因为无法确认服务器是否完成处理。
+
+任务修订、期限或凭据失效时停止使用原授权并重新读取 Project，有限观察不会恢复原授权。所有必需验证、PR、证据和人工决定齐备前不能把执行成功宣称为任务完成。
 
 ## API 范围
 
-Agent 执行令牌的服务端 allowlist 包括以下请求。
-
 | 方法 | API | 用途 |
 | --- | --- | --- |
-| GET | `/api/project/task/one`、`content`、`flow`、`files`、`filedetail`、`filedown` | 读取任务上下文及附件 |
-| GET | `/api/dialog/msg/list` | 仅读取与请求 task ID 匹配的任务对话 |
-| GET | `/api/project/execution/one` | 读取运行、证据和生命周期事件 |
-| POST | `/api/project/execution/claim` | 领取 Project 已创建的运行 |
-| POST | `/api/project/execution/report` | 回报运行状态和摘要 |
+| GET | `/api/project/task/one`、`content`、`flow`、`files`、`filedetail`、`filedown` | 读取任务上下文与附件 |
+| GET | `/api/dialog/msg/list` | 仅读取 task ID 与 dialog ID 匹配的任务对话 |
+| GET | `/api/project/execution/one` | 读取预算、运行、证据和生命周期事件 |
+| POST | `/api/project/execution/claim` | 领取已创建的运行 |
+| POST | `/api/project/execution/report` | 回报运行状态与摘要 |
+| POST | `/api/project/execution/observe` | 使用原领取令牌及独立观察凭据提交有限用量和停止声明 |
 
-接口之外的请求会被令牌授权中间件拒绝。Agent 令牌不能创建运行请求，也不能关联提交、修改任务或审批。上述操作需要常规 Project 用户令牌，并仍受原有业务权限校验。
+Agent 令牌不能创建请求、调整预算、关联目标、修改任务或审批。相关普通操作使用常规令牌并继续受原权限约束，续额及审批由实际用户在网页完成。

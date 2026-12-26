@@ -5,20 +5,23 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
+import copy
 import hashlib
 import json
+import math
 import os
 import signal
-import stat
+import queue
 import subprocess
 import sys
 import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 import project_api
+import project_execution_observation as observation
 
 
 class SupervisorError(RuntimeError):
@@ -59,7 +62,7 @@ def _ps_rows() -> list[tuple[int, int, str]]:
 def session_members(session_id: int) -> list[int]:
     members = []
     for pid, pgid, process_state in _ps_rows():
-        if pgid != session_id or process_state.startswith("Z"):
+        if process_state.startswith("Z"):
             continue
         try:
             if os.getsid(pid) == session_id:
@@ -152,12 +155,25 @@ def terminate_session(session_id: int, *, grace_seconds: float, saved_identity: 
             if leader_alive or not members:
                 raise SupervisorError("保存的进程身份与当前进程不匹配，拒绝发送信号")
 
-    try:
-        os.killpg(session_id, signal.SIGTERM)
-    except ProcessLookupError:
-        return True
-    except PermissionError as exc:
-        raise SupervisorError("没有权限停止受监督的本机进程组") from exc
+    def signal_groups(signum: int) -> None:
+        groups = set()
+        for pid in session_members(session_id):
+            try:
+                if os.getsid(pid) == session_id:
+                    groups.add(os.getpgid(pid))
+            except ProcessLookupError:
+                continue
+        for group in groups:
+            if group <= 1 or group == os.getpgrp():
+                raise SupervisorError("受监督进程组身份无效，拒绝向调用者发送信号")
+            try:
+                os.killpg(group, signum)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise SupervisorError("没有权限停止受监督的本机进程组") from exc
+
+    signal_groups(signal.SIGTERM)
 
     deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
@@ -166,12 +182,7 @@ def terminate_session(session_id: int, *, grace_seconds: float, saved_identity: 
         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
     if session_members(session_id):
-        try:
-            os.killpg(session_id, signal.SIGKILL)
-        except ProcessLookupError:
-            return True
-        except PermissionError as exc:
-            raise SupervisorError("没有权限强制结束受监督的本机进程组") from exc
+        signal_groups(signal.SIGKILL)
 
     deadline = time.monotonic() + max(1.0, grace_seconds)
     while time.monotonic() < deadline:
@@ -182,21 +193,10 @@ def terminate_session(session_id: int, *, grace_seconds: float, saved_identity: 
 
 
 def acquire_lock(state_path: Path):
-    lock_path = state_path.with_name(state_path.name + ".supervisor.lock")
-    if lock_path.is_symlink():
-        raise SupervisorError("监督器锁文件不能是符号链接")
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(lock_path, flags, 0o600)
-    os.chmod(lock_path, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as exc:
-        os.close(descriptor)
-        raise SupervisorError("该运行已有监督器在工作，拒绝启动第二个命令") from exc
-    return descriptor
+        return project_api.acquire_execution_lock(state_path)
+    except project_api.ProjectApiError as exc:
+        raise SupervisorError(str(exc)) from exc
 
 
 def inspect_project_run(
@@ -216,20 +216,41 @@ def inspect_project_run(
     runs = data.get("runs")
     if not isinstance(automation, dict) or not isinstance(runs, list):
         raise SupervisorError("Project 执行数据缺少自动化状态或运行列表")
-    run = next((item for item in runs if isinstance(item, dict) and int(item.get("id", 0)) == run_id), None)
+    run = next((item for item in runs if isinstance(item, dict)
+                and type(item.get("id")) is int and item["id"] == run_id), None)
     if run is None:
         raise SupervisorError("Project 已不再返回当前运行")
-    revision = int(automation.get("revision", 0))
-    run_revision = int(run.get("task_revision", 0))
+    if (type(automation.get("revision")) is not int or automation["revision"] < 1
+            or type(run.get("task_revision")) is not int or run["task_revision"] < 1
+            or not isinstance(run.get("capabilities", {}), dict)
+            or not isinstance(run.get("capabilities", {}).get("budget", {}), dict)):
+        raise SupervisorError("Project 返回的运行版本或预算能力格式无效")
+    if run.get("process_exit_reported_at"):
+        raise SupervisorError("Project 已收到本机退出回执，拒绝重新启动命令")
+    revision = automation["revision"]
+    run_revision = run["task_revision"]
     status = str(run.get("status", ""))
     paused = bool(automation.get("paused"))
+    result = {"stop": False, "revision": revision, "run_revision": run_revision, "status": status,
+              "budget": run.get("capabilities", {}).get("budget", {})}
     if paused:
-        return {"stop": True, "reason": "project_paused", "revision": revision, "run_revision": run_revision, "status": status}
-    if revision != run_revision:
-        return {"stop": True, "reason": "task_revision_changed", "revision": revision, "run_revision": run_revision, "status": status}
-    if status != "running":
-        return {"stop": True, "reason": "run_" + (status or "status_unknown"), "revision": revision, "run_revision": run_revision, "status": status}
-    return {"stop": False, "revision": revision, "run_revision": run_revision, "status": status}
+        result.update(stop=True, reason="project_paused")
+    elif revision != run_revision:
+        result.update(stop=True, reason="task_revision_changed")
+    elif status != "running":
+        result.update(stop=True, reason={"cancelled": "run_cancelled", "expired": "run_expired"}.get(status, "run_state_changed"))
+    if run.get("expires_at") and data.get("server_time"):
+        try:
+            expires = dt.datetime.fromisoformat(run["expires_at"].replace("Z", "+00:00"))
+            server = dt.datetime.fromisoformat(data["server_time"].replace("Z", "+00:00"))
+            if expires.tzinfo is None or server.tzinfo is None:
+                raise ValueError("missing timezone")
+            result["remaining_seconds"] = (expires - server).total_seconds()
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise SupervisorError("Project 返回的服务端时间或截止时间格式无效") from exc
+    elif result["budget"].get("enabled"):
+        raise SupervisorError("预算运行缺少服务端时间或截止时间，拒绝启动")
+    return result
 
 
 def save_supervisor_state(state_path: Path, state: dict[str, Any], **changes: Any) -> None:
@@ -250,203 +271,283 @@ def stop_child(process: subprocess.Popen[Any], identity: dict[str, Any], grace_s
     return True
 
 
+def start_request(function):
+    """Network threads never modify state and cannot delay local stop checks."""
+    result = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            result.put((True, function()))
+        except BaseException as exc:
+            result.put((False, exc))
+
+    threading.Thread(target=run, daemon=True, name="project-control-request").start()
+    return result
+
+
+def observation_request(config, state, payload, timeout):
+    return project_api.request_api(config, "POST", "/api/project/execution/observe", {
+        "task_id": state["task_id"], "run_id": state["run_id"], "observation": payload,
+    }, profile="agent", extra_headers={"X-YY-Observation-Secret": state["observation_secret"]}, timeout=timeout)
+
+
+def bounded_flush(config, state_path, state, *, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while state.get("observation_outbox"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise observation.ObservationError("观察上传超时，待发送回执已保留")
+        payload = copy.deepcopy(state["observation_outbox"][0])
+        snapshot = copy.deepcopy(state)
+        result = start_request(lambda: observation_request(config, snapshot, payload, remaining))
+        try:
+            success, value = result.get(timeout=remaining)
+        except queue.Empty:
+            raise observation.ObservationError("观察上传超时，待发送回执已保留") from None
+        if not success:
+            raise observation.ObservationError(observation.redact(value, state)) from None
+        observation.accept_observation(state_path, state, payload, value)
+
+
+def finish_local(args, state_path, state, *, status, reason, stopped, exit_code=None, monitor=None, config=None):
+    # No network call or state write is allowed to precede actual process stop.
+    if reason != "process_completed":
+        state["run_secret"] = None
+    save_supervisor_state(state_path, state, status=status, stop_reason=reason,
+                          process_group_exited=stopped, exit_code=exit_code, stopped_at=utc_now())
+    receipt_pending = False
+    if state.get("observation_secret"):
+        usage, final = None, False
+        if monitor is not None:
+            try:
+                usage = monitor.sample()
+                final = monitor.final and stopped is True
+            except observation.ObservationError:
+                usage = monitor.previous or None
+        if final and usage is not None:
+            usage = {metric: usage.get(metric) for metric in observation.METRICS}
+        observation.queue_observation(state_path, state, usage=usage, usage_final=final, stop={
+            "reason": reason, "host_interrupt": "unavailable", "process_group_exited": stopped,
+            "exit_code": exit_code,
+        })
+        try:
+            if config is None:
+                config = project_api.load_config(args.config)
+            bounded_flush(config, state_path, state)
+        except (project_api.ProjectApiError, observation.ObservationError, OSError) as exc:
+            receipt_pending = True
+            save_supervisor_state(state_path, state, receipt_delivery="pending", receipt_error=type(exc).__name__)
+        else:
+            save_supervisor_state(state_path, state, receipt_delivery="uploaded")
+    print(json.dumps({"status": status, "reason": reason, "process_group_exited": stopped,
+                      "receipt_pending": receipt_pending}, ensure_ascii=False))
+
+
 def run_supervisor(args: argparse.Namespace) -> int:
     state_path = Path(os.path.abspath(project_api.execution_state_path(args.run_id, args.state).expanduser()))
     lock_descriptor = acquire_lock(state_path)
+    process = None
+    identity = None
+    state = {}
+    previous_handlers = {}
     try:
         state = project_api.read_execution_state(state_path)
-        if int(state.get("task_id", 0)) != args.task_id or int(state.get("run_id", 0)) != args.run_id:
-            raise SupervisorError("运行状态文件与指定的任务或运行 ID 不匹配")
-        secret = state.get("run_secret")
-        if not isinstance(secret, str) or not secret:
+        project_api.validate_execution_binding(state, args.task_id, args.run_id)
+        prior = state.get("supervisor")
+        if isinstance(prior, dict) and (prior.get("launch_attempted") or prior.get("pid")):
+            if prior.get("status") in {"starting", "running", "stopping", "stop_failed"}:
+                pid = int(prior.get("pid", 0))
+                if pid <= 1:
+                    raise SupervisorError("旧运行曾尝试启动但缺少可核验的进程身份，拒绝重放命令，请检查原执行器")
+                stopped = terminate_session(pid, grace_seconds=args.stop_grace, saved_identity=prior)
+                finish_local(args, state_path, state, status="recovered_stopped" if stopped else "stop_failed",
+                             reason="supervisor_restarted", stopped=stopped)
+                return 75 if stopped else 70
+            if state.get("observation_outbox") and state.get("observation_secret"):
+                try:
+                    bounded_flush(project_api.load_config(args.config), state_path, state)
+                except (project_api.ProjectApiError, observation.ObservationError, OSError):
+                    pass
+            print(json.dumps({"status": prior.get("status"), "relaunched": False,
+                              "receipt_pending": bool(state.get("observation_outbox"))}, ensure_ascii=False))
+            return 75
+        pending_observations = state.get("observation_outbox") or []
+        if not isinstance(pending_observations, list):
+            raise SupervisorError("本地观察待发送队列格式无效")
+        if state.get("observation_process_exited") or any(
+                isinstance(payload, dict) and isinstance(payload.get("stop"), dict)
+                and payload["stop"].get("process_group_exited") is True for payload in pending_observations):
+            raise SupervisorError("该运行已有退出回执，拒绝重新启动命令")
+        if not isinstance(state.get("run_secret"), str) or not state["run_secret"]:
             raise SupervisorError("运行状态文件没有有效的 run_secret")
-        if not args.command:
-            raise SupervisorError("必须在 -- 后提供要监督的前台命令")
         command = args.command[1:] if args.command and args.command[0] == "--" else args.command
         if not command:
-            raise SupervisorError("监督命令不能为空")
-        prior = state.get("supervisor")
-        if isinstance(prior, dict) and prior.get("status") in {"starting", "running", "stopping"}:
-            pid = int(prior.get("pid", 0))
-            if pid > 1:
-                stopped = terminate_session(
-                    pid,
-                    grace_seconds=args.stop_grace,
-                    saved_identity=prior,
-                )
-                if not stopped:
-                    raise SupervisorError("重启恢复后仍有本机进程存活，拒绝重新启动命令")
-            save_supervisor_state(state_path, state, status="recovered_stopped", stop_reason="supervisor_restarted")
-            print(json.dumps({"status": "recovered_stopped", "relaunched": False}, ensure_ascii=False))
-            return 75
-
+            raise SupervisorError("必须在 -- 后提供要监督的前台命令")
         config = project_api.load_config(args.config)
+        first_request_at = time.monotonic()
         current = inspect_project_run(config, args.task_id, args.run_id)
+        budget = current.get("budget") or {}
+        if budget.get("enabled") and not state.get("observation_secret"):
+            raise SupervisorError("预算运行缺少独立观察凭据，拒绝降级执行")
         if current["stop"]:
-            save_supervisor_state(state_path, state, status="not_started", stop_reason=current["reason"])
-            print(json.dumps({"status": "not_started", "reason": current["reason"]}, ensure_ascii=False))
+            finish_local(args, state_path, state, status="not_started", reason=current["reason"],
+                         stopped=True, config=config)
             return 75
+        required = tuple(metric for limit, metric in (("max_total_tokens", "total_tokens"),
+                         ("max_cost_microusd", "cost_microusd")) if budget.get("limits", {}).get(limit) is not None)
+        monitor = observation.UsageMonitor(getattr(args, "usage_file", None), args.task_id, args.run_id,
+            timeout=getattr(args, "usage_timeout", 30.0), required=required,
+            previous=state.get("observation_local_usage"))
+        run_limits = budget.get("run_limits") or {}
+        deadline = None
+        deadline_reason = "budget_runtime" if budget.get("deadline_source") == "task_runtime" else "run_expired"
 
-        process = subprocess.Popen(command, start_new_session=True)
-        identity = process_identity(process.pid)
-        if identity is None:
-            # The command may have exited before ps could inspect it. Do not
-            # record a guessed process identity or start another command.
-            return_code = process.wait()
-            members = session_members(process.pid)
-            if members and not terminate_session(process.pid, grace_seconds=args.stop_grace):
-                save_supervisor_state(
-                    state_path,
-                    state,
-                    status="stop_failed",
-                    exit_code=return_code,
-                    stop_reason="leader_exited_descendants_remain",
-                    process_group_exited=False,
-                )
-                return 70
-            save_supervisor_state(
-                state_path,
-                state,
-                status="completed",
-                exit_code=return_code,
-                stop_reason="process_exited_before_registration",
-                process_group_exited=True,
-            )
-            return return_code
+        def shorten_deadline(snapshot, requested_at):
+            nonlocal deadline
+            remaining = snapshot.get("remaining_seconds")
+            if remaining is not None:
+                candidate = requested_at + max(0.0, remaining)
+                deadline = candidate if deadline is None else min(deadline, candidate)
 
-        supervisor_id = uuid.uuid4().hex
+        def usage_reason(usage):
+            for metric, reason in (("total_tokens", "budget_tokens"), ("cost_microusd", "budget_cost")):
+                limit = run_limits.get(metric)
+                if limit is not None and usage is not None and usage.get(metric) is not None and usage[metric] >= limit:
+                    return reason
+            return None
+
+        shorten_deadline(current, first_request_at)
         try:
-            save_supervisor_state(
-                state_path,
-                state,
-                **identity,
-                supervisor_id=supervisor_id,
-                command_sha256=command_digest(command),
-                started_at=utc_now(),
-                status="running",
-                stop_reason=None,
-                last_project_check_at=utc_now(),
-            )
-        except BaseException:
-            try:
-                stop_child(process, identity, args.stop_grace)
-            except BaseException:
-                pass
-            raise
-        last_success = time.monotonic()
-        stop_requested: dict[str, int] = {}
-        previous_handlers: dict[int, Any] = {}
+            usage = monitor.sample()
+            if monitor.final:
+                raise observation.ObservationError("已完成结算的用量文件不能用于启动命令")
+        except observation.ObservationError:
+            finish_local(args, state_path, state, status="not_started", reason="usage_unavailable",
+                         stopped=True, monitor=monitor, config=config)
+            return 78
+        reason = usage_reason(usage)
+        if reason or (deadline is not None and time.monotonic() >= deadline):
+            finish_local(args, state_path, state, status="not_started", reason=reason or deadline_reason,
+                         stopped=True, monitor=monitor, config=config)
+            return 75
+        if usage is not None and state.get("observation_secret"):
+            observation.queue_observation(state_path, state, usage=usage)
+        stop_requested = {}
 
         def handle_signal(signum, _frame):
             stop_requested["signal"] = signum
 
+        # Keep termination signals pending while the new child is registered.
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous_handlers[signum] = signal.signal(signum, handle_signal)
-
-        try:
-            while True:
-                if stop_requested:
-                    signum = stop_requested["signal"]
-                    save_supervisor_state(state_path, state, status="stopping", stop_reason=f"local_signal_{signum}")
-                    stopped = stop_child(process, identity, args.stop_grace)
-                    save_supervisor_state(
-                        state_path,
-                        state,
-                        status="interrupted" if stopped else "stop_failed",
-                        stop_reason=f"local_signal_{signum}",
-                        process_group_exited=stopped,
-                    )
-                    return 128 + signum
-
+        save_supervisor_state(state_path, state, status="starting", launch_attempted=True,
+                              supervisor_id=uuid.uuid4().hex, command_sha256=command_digest(command), started_at=utc_now())
+        if stop_requested:
+            finish_local(args, state_path, state, status="not_started", reason="local_signal",
+                         stopped=True, monitor=monitor, config=config)
+            return 128 + stop_requested["signal"]
+        process = subprocess.Popen(command, start_new_session=True)
+        identity = process_identity(process.pid)
+        if identity is None:
+            return_code = process.wait()
+            stopped = terminate_session(process.pid, grace_seconds=args.stop_grace)
+            finish_local(args, state_path, state, status="completed" if stopped else "stop_failed",
+                         reason="process_completed", stopped=stopped, exit_code=return_code, monitor=monitor, config=config)
+            return return_code if stopped else 70
+        save_supervisor_state(state_path, state, **identity, status="running", last_project_check_at=utc_now())
+        last_success = time.monotonic()
+        next_control, next_usage = last_success, last_success
+        inflight = None
+        while True:
+            now = time.monotonic()
+            reason, result_code, status = None, 75, "stopped_by_project"
+            if stop_requested:
+                reason, result_code, status = "local_signal", 128 + stop_requested["signal"], "interrupted"
+            elif deadline is not None and now >= deadline:
+                reason = deadline_reason
+            elif now - last_success >= args.control_timeout:
+                reason, result_code, status = "project_control_unavailable", 78, "control_unavailable"
+            else:
                 return_code = process.poll()
                 if return_code is not None:
-                    # Clean up descendants that remain in the session after
-                    # the leader returns. They were created under this command.
-                    members = session_members(process.pid)
-                    if members:
-                        stopped = terminate_session(process.pid, grace_seconds=args.stop_grace, saved_identity=identity)
-                        if not stopped:
-                            save_supervisor_state(state_path, state, status="stop_failed", exit_code=return_code, stop_reason="leader_exited_descendants_remain")
-                            return 70
-                    save_supervisor_state(
-                        state_path,
-                        state,
-                        status="completed",
-                        exit_code=return_code,
-                        process_group_exited=True,
-                        stop_reason=None,
-                    )
-                    return return_code
-
+                    stopped = terminate_session(process.pid, grace_seconds=args.stop_grace, saved_identity=identity)
+                    finish_local(args, state_path, state, status="completed" if stopped else "stop_failed",
+                                 reason="process_completed", stopped=stopped, exit_code=return_code, monitor=monitor, config=config)
+                    return return_code if stopped else 70
+                if now >= next_usage:
+                    try:
+                        usage = monitor.sample()
+                        reason = usage_reason(usage)
+                        if monitor.final and not reason:
+                            reason, result_code, status = "usage_unavailable", 78, "usage_unavailable"
+                        if usage is not None and state.get("observation_secret") and not reason:
+                            observation.queue_observation(state_path, state, usage=usage)
+                    except observation.ObservationError:
+                        reason, result_code, status = "usage_unavailable", 78, "usage_unavailable"
+                    next_usage = now + args.poll_interval
+            if reason:
+                stopped = stop_child(process, identity, args.stop_grace)
+                finish_local(args, state_path, state, status=status if stopped else "stop_failed", reason=reason,
+                             stopped=stopped, exit_code=process.returncode, monitor=monitor, config=config)
+                return result_code if stopped else 70
+            if inflight is not None:
                 try:
-                    remaining = max(0.1, args.control_timeout - (time.monotonic() - last_success))
-                    current = inspect_project_run(
-                        config,
-                        args.task_id,
-                        args.run_id,
-                        timeout=min(5.0, remaining),
-                    )
-                except Exception as exc:  # bounded fail-closed control-plane outage
-                    if time.monotonic() - last_success >= args.control_timeout:
-                        reason = "project_control_unavailable"
-                        save_supervisor_state(state_path, state, status="stopping", stop_reason=reason)
-                        stopped = stop_child(process, identity, args.stop_grace)
-                        save_supervisor_state(
-                            state_path,
-                            state,
-                            status="control_unavailable" if stopped else "stop_failed",
-                            stop_reason=reason,
-                            process_group_exited=stopped,
-                            last_control_error=type(exc).__name__,
-                        )
-                        print(json.dumps({"status": "control_unavailable", "process_group_exited": stopped}, ensure_ascii=False))
-                        return 78
-                    time.sleep(min(args.poll_interval, max(0.0, args.control_timeout - (time.monotonic() - last_success))))
-                    continue
-
-                last_success = time.monotonic()
-                save_supervisor_state(
-                    state_path,
-                    state,
-                    last_project_check_at=utc_now(),
-                    observed_revision=current["revision"],
-                    observed_run_status=current["status"],
-                )
-                if current["stop"]:
-                    reason = current["reason"]
-                    save_supervisor_state(state_path, state, status="stopping", stop_reason=reason)
-                    stopped = stop_child(process, identity, args.stop_grace)
-                    save_supervisor_state(
-                        state_path,
-                        state,
-                        status="stopped_by_project" if stopped else "stop_failed",
-                        stop_reason=reason,
-                        process_group_exited=stopped,
-                        stopped_at=utc_now(),
-                    )
-                    print(json.dumps({"status": "stopped_by_project", "reason": reason, "process_group_exited": stopped}, ensure_ascii=False))
-                    return 75 if stopped else 70
-                time.sleep(args.poll_interval)
-        except BaseException:
+                    success, value = inflight["result"].get_nowait()
+                except queue.Empty:
+                    pass
+                else:
+                    job, inflight = inflight, None
+                    if success and job["kind"] == "control":
+                        last_success = time.monotonic()
+                        current = value
+                        shorten_deadline(current, job["started"])
+                        save_supervisor_state(state_path, state, last_project_check_at=utc_now(),
+                            observed_revision=current["revision"], observed_run_status=current["status"])
+                        if current["stop"]:
+                            stopped = stop_child(process, identity, args.stop_grace)
+                            finish_local(args, state_path, state, status="stopped_by_project" if stopped else "stop_failed",
+                                         reason=current["reason"], stopped=stopped, exit_code=process.returncode, monitor=monitor, config=config)
+                            return 75 if stopped else 70
+                    elif success:
+                        observation.accept_observation(state_path, state, job["payload"], value)
+                    else:
+                        save_supervisor_state(state_path, state, last_control_error=type(value).__name__)
+                    if job["kind"] == "control":
+                        next_control = time.monotonic() + args.poll_interval
+            if inflight is None:
+                started = time.monotonic()
+                remaining = args.control_timeout - (started - last_success)
+                if deadline is not None:
+                    remaining = min(remaining, deadline - started)
+                timeout = max(0.001, min(5.0, remaining))
+                if started >= next_control:
+                    inflight = {"kind": "control", "started": started,
+                        "result": start_request(lambda: inspect_project_run(config, args.task_id, args.run_id, timeout=timeout))}
+                elif state.get("observation_outbox"):
+                    payload = copy.deepcopy(state["observation_outbox"][0])
+                    snapshot = copy.deepcopy(state)
+                    inflight = {"kind": "observation", "started": started, "payload": payload,
+                        "result": start_request(lambda: observation_request(config, snapshot, payload, timeout))}
+            interval = min(0.05, args.poll_interval, max(0.0, args.control_timeout - (time.monotonic() - last_success)))
+            if deadline is not None:
+                interval = min(interval, max(0.0, deadline - time.monotonic()))
+            time.sleep(interval)
+    except BaseException:
+        if process is not None:
             try:
-                if session_members(process.pid):
+                if identity is not None:
                     stopped = stop_child(process, identity, args.stop_grace)
-                    save_supervisor_state(
-                        state_path,
-                        state,
-                        status="interrupted" if stopped else "stop_failed",
-                        stop_reason="supervisor_exception",
-                        process_group_exited=stopped,
-                    )
+                else:
+                    stopped = terminate_session(process.pid, grace_seconds=args.stop_grace)
+                    process.wait(timeout=max(1.0, args.stop_grace))
+                finish_local(args, state_path, state, status="interrupted" if stopped else "stop_failed",
+                             reason="supervisor_exception", stopped=stopped, exit_code=process.returncode)
             except BaseException:
-                # Preserve the original failure. The prior state remains a
-                # recovery marker for the next supervisor invocation.
                 pass
-            raise
-        finally:
-            for signum, previous_handler in previous_handlers.items():
-                signal.signal(signum, previous_handler)
+        raise
     finally:
+        for signum, previous_handler in previous_handlers.items():
+            signal.signal(signum, previous_handler)
         os.close(lock_descriptor)
 
 
@@ -459,11 +560,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--poll-interval", type=float, default=5.0)
     parser.add_argument("--control-timeout", type=float, default=30.0)
     parser.add_argument("--stop-grace", type=float, default=5.0)
+    parser.add_argument("--usage-file", type=Path, help="宿主写入的本次运行私有累计用量 JSON")
+    parser.add_argument("--usage-timeout", type=float, default=30.0, help="累计用量文件最长未更新时间，默认 30 秒")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- 后面的本机前台命令及参数")
     args = parser.parse_args()
     if args.task_id <= 0 or args.run_id <= 0:
         parser.error("task-id 和 run-id 必须为正整数")
-    if args.poll_interval < 0.1 or args.control_timeout < args.poll_interval or args.stop_grace < 0.1:
+    if (any(not math.isfinite(value) for value in (args.poll_interval, args.control_timeout, args.stop_grace, args.usage_timeout))
+            or args.poll_interval < 0.1 or args.control_timeout < args.poll_interval or args.stop_grace < 0.1
+            or args.usage_timeout < args.poll_interval):
         parser.error("轮询间隔至少 0.1 秒，控制超时需不少于轮询间隔，停止宽限期至少 0.1 秒")
     return args
 
@@ -472,8 +577,12 @@ def main() -> int:
     args = build_parser()
     try:
         return run_supervisor(args)
-    except (SupervisorError, project_api.ProjectApiError, OSError, subprocess.SubprocessError) as exc:
-        print(f"Project execution supervisor: {exc}", file=sys.stderr)
+    except (SupervisorError, project_api.ProjectApiError, observation.ObservationError, OSError, subprocess.SubprocessError) as exc:
+        try:
+            state = project_api.read_execution_state(project_api.execution_state_path(args.run_id, args.state))
+        except (project_api.ProjectApiError, OSError):
+            state = {}
+        print(f"Project execution supervisor {observation.redact(exc, state)}", file=sys.stderr)
         return 1
 
 

@@ -26,6 +26,7 @@ import uuid
 from maintenance_evidence import Collector, SLUG, digest, sanitize, select_work
 from maintenance_sandbox import AgentFailure, ProcessFailure, run_agent, run_logged, sandbox_command
 import tester
+import maintenance_local
 
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ DEFAULT_CONFIG = Path.home() / ".config/yeying/tester/maintenance.json"
 DEFAULT_LIMITS = {
     "history_limit": 10, "failure_projects_per_run": 1, "agent_seconds": 900, "cycle_seconds": 3600,
     "retry_seconds": 21600, "coverage_interval_seconds": 604800, "pr_recheck_seconds": 86400,
+    "verification_wait_seconds": 600,
     "max_patch_files": 25, "max_patch_bytes": 256000,
 }
 PROTECTED_PATH = re.compile(r"(?:^|/)(?:\.git(?:hub)?|\.codex|\.claude|\.env(?:\..*)?|node_modules|vendor|credentials)(?:/|$)")
@@ -77,7 +79,7 @@ def load_config(path):
     path = path.expanduser().absolute()
     config = read_private(path)
     allowed = {"schema_version", "mode", "tester_config", "state_dir", "published_report_root", "source_repositories",
-               "fork_owner", "projects", "limits", "agent", "delivery", "test_lock_file"}
+               "fork_owner", "projects", "limits", "agent", "delivery", "notifications", "test_lock_file", "local_source", "private_report_root"}
     if set(config) - allowed or config.get("schema_version") != 1:
         raise ValueError("Unknown configuration keys or unsupported schema_version.")
     if config.get("mode", "analyze") not in ("analyze", "repair"):
@@ -100,7 +102,37 @@ def load_config(path):
         raise ValueError("Use history_limit 1-50 and failure_projects_per_run 1-5.")
     if limits["cycle_seconds"] > 14400 or limits["agent_seconds"] > limits["cycle_seconds"]:
         raise ValueError("A cycle is bounded to four hours and must cover its agent time budget.")
+    if limits["verification_wait_seconds"] > 3600:
+        raise ValueError("Verification lock wait is limited to one hour.")
     config["limits"] = limits
+    notifications = config.setdefault("notifications", {})
+    if not isinstance(notifications, dict) or set(notifications) - {"enabled", "feishu_config", "deployer_common", "scene", "prefix"}:
+        raise ValueError("Notifications contain unsupported fields.")
+    if type(notifications.get("enabled", False)) is not bool:
+        raise ValueError("notifications.enabled must be a boolean.")
+    notifications.setdefault("enabled", False)
+    if notifications["enabled"]:
+        for key in ("feishu_config", "deployer_common"):
+            target = notifications.get(key)
+            if not isinstance(target, str) or not target:
+                raise ValueError(f"Enabled Feishu notifications require notifications.{key}.")
+            target_path = (path.parent / Path(target).expanduser()).absolute()
+            if target_path.is_symlink() or not target_path.is_file():
+                raise ValueError(f"Configured Feishu notification file is missing or unsafe: {key}.")
+            if key == "feishu_config":
+                if target_path.stat().st_mode & 0o077:
+                    raise ValueError("Feishu configuration must have permissions 0600 or stricter.")
+                if target_path.stat().st_size > 65536:
+                    raise ValueError("Feishu configuration exceeds its size limit.")
+            notifications[key] = str(target_path)
+        if not isinstance(notifications.get("scene", "default_notify"), str) or not re.fullmatch(
+                r"[a-z][a-z0-9_]{0,63}", notifications.get("scene", "default_notify")):
+            raise ValueError("notifications.scene must be a lowercase Deployer notify scene.")
+        notifications.setdefault("scene", "default_notify")
+        if not isinstance(notifications.get("prefix", "[Tester维护]"), str):
+            raise ValueError("notifications.prefix must be a string.")
+        notifications.setdefault("prefix", "[Tester维护]")
+    maintenance_local.local_settings(config, path)
     repositories = config.get("source_repositories", {})
     projects = config.get("projects", {})
     if not isinstance(repositories, dict) or not repositories or "tester" not in repositories:
@@ -126,8 +158,15 @@ def load_config(path):
         if not isinstance(checks, list):
             raise ValueError("Project checks must be an array.")
         for check in checks:
-            if not isinstance(check, dict) or set(check) - {"repository", "project", "argv", "kind", "timeout_seconds", "result_file"}:
+            if not isinstance(check, dict) or set(check) - {"repository", "project", "argv", "kind", "timeout_seconds", "result_file", "runner"}:
                 raise ValueError("Unknown verification check fields.")
+            if "runner" in check:
+                if (check["runner"] != "local-source" or not config.get("local_source")
+                        or check.get("kind") != "e2e" or "tester" not in targets or name not in targets
+                        or set(check) - {"runner", "kind", "timeout_seconds"}):
+                    raise ValueError("Local-source E2E uses fixed project, executable and result paths.")
+                check.update(repository="tester", project=name, result_file=f"output/{name}.json",
+                             argv=["python3", "/skill/scripts/maintenance_candidate.py", name])
             argv = check.get("argv")
             if check.get("repository") not in targets or not isinstance(argv, list) or not argv or any(not isinstance(a, str) for a in argv):
                 raise ValueError("Checks require a configured repository and an argv array.")
@@ -168,7 +207,7 @@ def load_config(path):
         raise ValueError("delivery.enabled must be a boolean.")
     if config["mode"] == "repair" and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", config.get("fork_owner", "")):
         raise ValueError("Repair mode requires the authorized personal fork_owner.")
-    for key in ("test_lock_file", "published_report_root"):
+    for key in ("test_lock_file", "published_report_root", "private_report_root"):
         if config.get(key):
             if not isinstance(config[key], str):
                 raise ValueError("Configured filesystem locations must be strings.")
@@ -181,15 +220,21 @@ def load_config(path):
 
 
 @contextmanager
-def lock_file(path, *, create=True):
+def lock_file(path, *, create=True, wait_seconds=0):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     flags = os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW
     descriptor = os.open(path, flags, 0o600)
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Busy("A test batch or another maintenance invocation holds the configured lock.") from None
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                delay = deadline - time.monotonic()
+                if delay <= 0:
+                    raise Busy("A test batch or another maintenance invocation holds the configured lock.") from None
+                time.sleep(min(5, delay))
         yield
     finally:
         os.close(descriptor)
@@ -271,8 +316,19 @@ def fetch_github_main(repo, remote, url):
     return alternate
 
 
+def classify_pending_fork_commits(messages):
+    commits = [item.strip() for item in messages.split("\x00") if item.strip()]
+    return bool(commits), any("[tester-maintenance:" not in item for item in commits)
+
+
+def pending_fork_repositories(commits, changes):
+    return sorted(name for name in changes if commits.get(name, {}).get("fork_has_unrelated", False))
+
+
 def prepare_repositories(config, task, workspace):
-    targets = config["projects"][task["project"]]["repositories"]
+    project_config = config["projects"][task["project"]]
+    targets = project_config["repositories"]
+    writable = set(project_config.get("writable_repositories", []))
     locations = workspace / "repositories"
     locations.mkdir(parents=True, mode=0o700)
     commits = {}
@@ -289,7 +345,9 @@ def prepare_repositories(config, task, workspace):
         fetched_url = fetch_github_main(destination, "upstream", upstream)
         baseline = git(destination, "rev-parse", "FETCH_HEAD")
         pending = ""
-        if config["mode"] == "repair":
+        fork_head = None
+        fork_has_unrelated = False
+        if config["mode"] == "repair" and name in writable:
             origin = (f"https://github.com/{config['fork_owner']}/{repository}.git" if fetched_url.startswith("https://")
                       else f"git@github.com:{config['fork_owner']}/{repository}.git")
             if github_identity(origin) == (owner, repository):
@@ -297,11 +355,9 @@ def prepare_repositories(config, task, workspace):
             git(destination, "remote", "set-url", "origin", origin)
             fetch_github_main(destination, "origin", origin)
             fork = git(destination, "rev-parse", "FETCH_HEAD")
-            # Do not combine autonomous edits with unrelated unmerged contributor work.
             pending = git(destination, "log", "--format=%B%x00", f"{baseline}..{fork}")
-            if pending and any("[tester-maintenance:" not in item for item in pending.split("\x00") if item.strip()):
-                raise ValueError("The personal fork has unrelated unmerged work. Source checkouts remain untouched.")
-            if pending:
+            has_pending, fork_has_unrelated = classify_pending_fork_commits(pending)
+            if has_pending and not fork_has_unrelated:
                 git(destination, "checkout", "-B", "main", fork)
                 ancestor = subprocess.run(["git", "-C", str(destination), "merge-base", "--is-ancestor", baseline, fork],
                                           capture_output=True, timeout=10).returncode == 0
@@ -316,10 +372,12 @@ def prepare_repositories(config, task, workspace):
                     baseline = fork
             elif git(destination, "rev-parse", baseline + "^{tree}") == git(destination, "rev-parse", fork + "^{tree}"):
                 baseline = fork  # Avoid copying a merge commit solely to synchronize history.
+            fork_head = fork
         git(destination, "checkout", "-B", "main", baseline)
         commits[name] = {"head": baseline, "tree": git(destination, "rev-parse", "HEAD^{tree}"),
                          "community_head": git(destination, "rev-parse", "upstream/main"),
-                         "pending_maintenance": bool(pending),
+                         "pending_maintenance": bool(pending) and not fork_has_unrelated,
+                         "fork_head": fork_head, "fork_has_unrelated": fork_has_unrelated,
                          "upstream": f"{owner}/{repository}",
                          "fetch_transport": "https" if fetched_url.startswith("https://") else "ssh"}
     return commits
@@ -395,7 +453,7 @@ def source_snapshot(workspace, changes):
             for name, files in changes.items()}
 
 
-def check_e2e_result(path, project, started, baseline=None, output_root=None):
+def check_e2e_result(path, project, started, baseline=None, output_root=None, trusted_node_file=None):
     if output_root is not None:
         output_root = Path(output_root)
         if output_root.is_symlink() or not path.resolve().is_relative_to(output_root.resolve()):
@@ -415,6 +473,13 @@ def check_e2e_result(path, project, started, baseline=None, output_root=None):
     cases = [case for case in result["cases"] if case.get("project") == project]
     if result.get("status") != "passed" or not cases or any(case.get("outcome") != "expected" or case.get("expected_status") != "passed" for case in cases):
         raise ValueError("E2E verification needs executed passing assertions with no skipped, flaky or expected-failure cases.")
+    if trusted_node_file is not None:
+        if project != "node":
+            raise ValueError("Unexpected trusted Node result for another project.")
+        check_e2e_result(trusted_node_file, "node", started)
+        host = json.loads(trusted_node_file.read_text())
+        cases.extend(host["cases"])
+        result["trusted_node_result_sha256"] = digest(host)
     identifiers = set()
     for case in cases:
         identifier, file, case_ids, attempts = (case.get(field) for field in ("id", "file", "case_ids", "attempts"))
@@ -470,19 +535,24 @@ def verify(config, task, workspace, private, commits, remaining, changes=None):
     receipts = []
     for index, check in enumerate(checks):
         started = time.time()
-        repo = workspace / "repositories" / check["repository"]
         result_file = workspace / check["result_file"] if check.get("result_file") else None
-        if result_file and result_file.exists():
+        if result_file and (result_file.exists() or result_file.is_symlink()):
             raise ValueError("The E2E result_file already exists before verification.")
-        argv = sandbox_command(config["agent"], workspace, home, commits, check["argv"], writable=True,
-                               cwd="/workspace/repositories/" + check["repository"])
-        receipt = run_logged(argv, workspace, private / f"verification-{index}.log",
-                             min(check.get("timeout_seconds", 600), remaining()))
+        log = private / f"verification-{index}.log"
+        timeout = min(check.get("timeout_seconds", 600), remaining())
+        if check.get("runner") == "local-source":
+            receipt = maintenance_local.run_local(config, check["project"], workspace, home,
+                                                  private, commits, changes or {}, log, timeout)
+        else:
+            argv = sandbox_command(config["agent"], workspace, home, commits, check["argv"], writable=True,
+                                   cwd="/workspace/repositories/" + check["repository"])
+            receipt = run_logged(argv, workspace, log, timeout)
         receipt.update({"repository": check["repository"], "argv": check["argv"], "kind": check["kind"]})
         if check["kind"] == "e2e":
             project = check.get("project", task["project"])
             baseline = task["evidence"].get("last_executed") if project == task["project"] else None
-            receipt.update(check_e2e_result(result_file, project, started, baseline, workspace / "output"))
+            trusted = private / "node-trusted/node.json" if receipt.get("trusted_node_cases") else None
+            receipt.update(check_e2e_result(result_file, project, started, baseline, workspace / "output", trusted))
         receipts.append(receipt)
     return receipts
 
@@ -514,7 +584,7 @@ def configured_secrets(config):
     return secrets
 
 
-def existing_delivery_pr(delivery, upstream, fork_owner):
+def github_read(delivery, upstream, endpoint):
     """Read existing metadata through the installed GitHub skill's credential loader."""
     scripts = str(Path(delivery["github_skill"]) / "scripts")
     if scripts not in sys.path:
@@ -524,8 +594,7 @@ def existing_delivery_pr(delivery, upstream, fork_owner):
     from urllib.request import Request, urlopen
     settings = load(Path(delivery["github_config"]), "api").resolve(upstream)
     credential = credentials_for(settings, require_fork=False)
-    query = urlencode({"state": "open", "head": fork_owner + ":main", "base": "main", "per_page": 1})
-    request = Request("https://api.github.com/repos/" + upstream + "/pulls?" + query, headers={
+    request = Request("https://api.github.com/repos/" + upstream + endpoint, headers={
         "Accept": "application/vnd.github+json", "Authorization": "Bearer " + credential.pull_request_token,
         "User-Agent": "yeying-tester-maintenance",
     })
@@ -533,7 +602,12 @@ def existing_delivery_pr(delivery, upstream, fork_owner):
         raw = response.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError("Existing GitHub PR metadata exceeds its inspection budget.")
-    values = json.loads(raw)
+    return json.loads(raw)
+
+
+def existing_delivery_pr(delivery, upstream, fork_owner):
+    query = urlencode({"state": "open", "head": fork_owner + ":main", "base": "main", "per_page": 1})
+    values = github_read(delivery, upstream, "/pulls?" + query)
     if not isinstance(values, list):
         raise ValueError("GitHub did not return a valid pull-request list.")
     return values[0] if values else None
@@ -583,6 +657,7 @@ def publish(config, task, workspace, private, commits, changes, receipts, result
         git(repo, "-c", "user.name=" + delivery.get("author_name", "YeYing Tester maintenance"),
             "-c", "user.email=" + delivery.get("author_email", "tester-maintenance@users.noreply.github.com"),
             "-c", "commit.gpgsign=false", "commit", "-m", message)
+        verified_tree = git(repo, "rev-parse", "HEAD^{tree}")
         body = private / ("pr-" + name + ".md")
         body.write_text(description)
         body.chmod(0o600)
@@ -591,12 +666,13 @@ def publish(config, task, workspace, private, commits, changes, receipts, result
         run_logged([*argv, "--dry-run"], repo, private / ("delivery-dry-run-" + name + ".log"), min(300, remaining()))
         run_logged(argv, repo, private / ("delivery-" + name + ".log"), min(600, remaining()))
         head = git(repo, "rev-parse", "HEAD")
-        if head != git(repo, "rev-parse", "origin/main"):
-            raise ValueError("GitHub delivery did not align the verified origin/main.")
+        if head != git(repo, "rev-parse", "origin/main") or verified_tree != git(repo, "rev-parse", "HEAD^{tree}"):
+            raise ValueError("GitHub delivery did not align the verified tree and origin/main.")
         text = (private / ("delivery-" + name + ".log")).read_text()
         urls = re.findall(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+", text)
-        if not urls:
-            raise ValueError("GitHub delivery did not return a pull request URL.")
+        expected_prefix = "https://github.com/" + commits[name]["upstream"] + "/pull/"
+        if not urls or not urls[-1].startswith(expected_prefix):
+            raise ValueError("GitHub delivery did not return a pull request URL for the configured community repository.")
         published[name] = {"commit": head, "pr": urls[-1], "files": files}
         private_json(private / "delivery-receipt.json", {"status": "publishing", "repositories": published})
     private_json(private / "delivery-receipt.json", {"status": "published", "repositories": published})
@@ -635,9 +711,14 @@ def process_task(config, task, run, remaining):
         raise ValueError("The analysis phase changed repository files.")
     outcome = {"status": result["status"] if result["status"] in ("blocked", "no_change") else "analyzed",
                "project": task["project"], "kind": task["kind"], "result": result}
-    if config["mode"] != "repair" or result["status"] in ("blocked", "no_change") or result["classification"] == "unresolved":
+    if result["classification"] == "unresolved":
+        return {**outcome, "status": "blocked", "reason": "The analysis did not establish a cause."}
+    if config["mode"] != "repair" or result["status"] in ("blocked", "no_change"):
+        if config["mode"] == "repair" and task["kind"] == "failure" and result["status"] == "no_change":
+            return {**outcome, "status": "blocked", "reason": "No verified recovery for this failed batch."}
         return outcome
     writable = config["projects"][task["project"]]["writable_repositories"]
+    private_json(workspace / "analysis.json", result)
     value, receipt = run_agent(config["agent"], workspace, private, commits, "repair", task_prompt(task, "repair", commits, writable),
                                min(config["limits"]["agent_seconds"], remaining()),
                                writable_repositories=writable)
@@ -647,18 +728,30 @@ def process_task(config, task, run, remaining):
         raise ValueError("The proposed patch changes a read-only dependency repository.")
     private_json(private / "repair.json", {"result": result, "process": receipt, "changes": changes})
     if not changes:
+        if task["kind"] == "failure" or result["status"] != "no_change" or result["classification"] == "unresolved":
+            return {**outcome, "status": "blocked", "result": result, "reason": "Repair produced no supported patch."}
         return {**outcome, "status": "no_change", "result": result}
     if result["status"] != "changed" or result["classification"] == "unresolved":
         raise ValueError("Source changes disagree with the agent's supported repair result.")
+    # Reject changes that no configured runner can execute before waiting on the GPU.
+    for affected in affected_projects(config, task, changes):
+        if any(check.get("runner") == "local-source" for check in config["projects"].get(affected, {}).get("checks", [])):
+            maintenance_local.validate_scope(affected, changes)
     patch_before_verification = source_snapshot(workspace, changes)
     prepare_verification(workspace, changes, commits)
-    with lock_file(Path(config.get("test_lock_file", config["state_dir"] + "/verification.lock"))):
+    wait = min(config["limits"]["verification_wait_seconds"], max(0, remaining() - 120))
+    with lock_file(Path(config.get("test_lock_file", config["state_dir"] + "/verification.lock")), wait_seconds=wait):
         receipts = verify(config, task, workspace, private, commits, remaining, changes)
     # Verification runs untrusted repository code. Check its effects before committing anything.
     final_changes = inspect_changes(config, workspace, commits, secrets)
     if final_changes != changes or source_snapshot(workspace, final_changes) != patch_before_verification:
         raise ValueError("Verification changed the proposed source patch.")
     private_json(private / "verification.json", receipts)
+    if config["delivery"].get("enabled"):
+        blocked_repositories = pending_fork_repositories(commits, changes)
+        if blocked_repositories:
+            raise ValueError("Automatic PR delivery is blocked for changed repositories with unrelated work on the personal fork: "
+                             + ", ".join(blocked_repositories) + ". Other project maintenance can continue.")
     delivery = publish(config, task, workspace, private, commits, changes, receipts, result, remaining)
     return {**outcome, **delivery, "result": result, "verification": receipts}
 
@@ -671,13 +764,70 @@ def doctor(config):
     checks["agent"] = {"command": bool(agent.get("command") and os.access(agent["command"], os.X_OK)),
                        "auth_file": bool(agent.get("auth_file") and Path(agent["auth_file"]).is_file()),
                        "command_root": bool(agent.get("command_root") and Path(agent["command_root"]).is_dir())}
+    if config.get("local_source"):
+        checks["local_source_prerequisites"] = maintenance_local.readiness(config["local_source"])
     checks["mode"] = config["mode"]
     checks["delivery_enabled"] = config["delivery"].get("enabled", False)
+    notifications = config.get("notifications", {})
+    checks["notifications"] = {
+        "enabled": notifications.get("enabled", False),
+        "feishu_config": bool(notifications.get("feishu_config") and Path(notifications["feishu_config"]).is_file()),
+        "deployer_common": bool(notifications.get("deployer_common") and Path(notifications["deployer_common"]).is_file()),
+    }
+    checks["ready_for_scheduled_reporting"] = (
+        checks["notifications"]["enabled"] and checks["notifications"]["feishu_config"]
+        and checks["notifications"]["deployer_common"]
+    )
     checks["projects_without_e2e_verification"] = [name for name, value in config["projects"].items()
                                                 if not any(check["kind"] == "e2e" for check in value.get("checks", []))]
     checks["ready_for_analysis"] = checks["bubblewrap"] and all(checks["repositories"].values()) and all(checks["agent"].values())
     checks["scheduler_installed_by_this_command"] = False
     return checks
+
+
+def track_delivery(state, outcome):
+    repositories = outcome.get("repositories") or outcome.get("delivery", {}).get("repositories", {})
+    for details in repositories.values():
+        url, head = details.get("pr", ""), details.get("commit", "")
+        if (re.fullmatch(r"https://github[.]com/[\w.-]+/[\w.-]+/pull/[1-9]\d*", url)
+                and re.fullmatch("[a-f0-9]{40}", head)):
+            state.setdefault("pull_requests", {})[url] = {"head": head, "status": "open"}
+
+
+def refresh_pull_requests(config, state, remaining):
+    """Report merges only after GitHub confirms the tracked commit and fork."""
+    if not config.get("delivery", {}).get("enabled"):
+        return []
+    updates = []
+    pending = state.get("pull_requests", {})
+    for url in sorted(pending, key=lambda item: pending[item].get("checked_at", 0)):
+        item = pending[url]
+        if item.get("status") in ("closed", "merged"):
+            continue
+        match = re.fullmatch(r"https://github[.]com/([\w.-]+/[\w.-]+)/pull/([1-9]\d*)", url)
+        if not match:
+            continue
+        if len(updates) == 5 or remaining() < 35:
+            break
+        upstream, number = match.groups()
+        status = "unknown"
+        try:
+            data = github_read(config["delivery"], upstream, "/pulls/" + number)
+            if (data["base"]["repo"]["full_name"] == upstream and data["base"]["ref"] == "main"
+                    and data["head"]["repo"]["full_name"] == config["fork_owner"] + "/" + upstream.split("/")[1]
+                    and data["head"]["ref"] == "main" and data["number"] == int(number)):
+                if data["head"]["sha"] != item["head"]:
+                    status = "head_changed"
+                elif data.get("merged_at"):
+                    status = "merged"
+                elif data.get("state") in ("open", "closed"):
+                    status = data["state"]
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError):
+            # One unavailable readback must not interrupt analysis of new failures.
+            pass
+        item.update(status=status, checked_at=time.time())
+        updates.append({"pr": url, "status": status, "head": item["head"]})
+    return updates
 
 
 def load_state(root):
@@ -717,6 +867,12 @@ def run_cycle(config, *, collect_only=False, projects=None):
             tasks = select_work(packet, state, config)
             private_json(run / "work-items.json", tasks)
             summary["selected"] = [{key: item.get(key) for key in ("project", "kind", "fingerprint", "review_coverage")} for item in tasks]
+            summary["projects"] = {}
+            for name, data in packet.get("projects", {}).items():
+                latest = data.get("latest") or {}
+                executed = data.get("last_executed") or {}
+                summary["projects"][name] = {"run": latest.get("run"), "stage": latest.get("stage"),
+                                             "executed_run": executed.get("run"), "counts": executed.get("counts")}
             queue = packet["overview"].get("queue", {})
             if collect_only:
                 summary["status"] = "collected"
@@ -724,19 +880,37 @@ def run_cycle(config, *, collect_only=False, projects=None):
                 summary["status"] = "deferred"
                 summary["reason"] = "Tester has an active or queued batch. No model or source change was started."
             else:
+                summary["pull_requests"] = refresh_pull_requests(config, state, remaining)
+                if summary["pull_requests"]:
+                    private_json(root / "state.json", state)
                 for task in tasks:
+                    task["tracked_pull_requests"] = summary["pull_requests"]
                     remaining()
                     try:
                         outcome = process_task(config, task, run, remaining)
-                    except (OSError, ValueError, ProcessFailure, subprocess.SubprocessError) as error:
+                    except (Busy, OSError, ValueError, ProcessFailure, subprocess.SubprocessError) as error:
                         outcome = {"project": task["project"], "kind": task["kind"], "status": "blocked",
                                    "reason": sanitize(str(error), configured_secrets(config))}
                         if isinstance(error, AgentFailure):
                             outcome["error_code"] = error.code
-                        partial = run / (task["project"] + "-" + task["kind"]) / "delivery-receipt.json"
+                        directory = run / (task["project"] + "-" + task["kind"])
+                        for filename in ("repair.json", "analysis.json"):
+                            evidence = directory / filename
+                            if evidence.is_file():
+                                outcome["result"] = read_private(evidence)["result"]
+                                break
+                        verification = directory / "verification.json"
+                        if verification.is_file():
+                            outcome["verification"] = read_private(verification)
+                        partial = directory / "delivery-receipt.json"
                         if partial.is_file():
                             outcome["delivery"] = read_private(partial)
+                    latest = task.get("evidence", {}).get("latest") or {}
+                    outcome["batch"] = latest.get("run")
+                    outcome["stage"] = latest.get("stage")
+                    outcome["service"] = task.get("evidence", {}).get("preflight_service")
                     summary["items"].append(outcome)
+                    track_delivery(state, outcome)
                     state["work"][task["fingerprint"]] = {"checked_at": time.time(), "status": outcome["status"],
                                                             "run": run_id, "project": task["project"]}
                     if task.get("review_coverage") and outcome["status"] not in ("blocked", "deferred"):
@@ -759,6 +933,68 @@ def run_cycle(config, *, collect_only=False, projects=None):
         return summary
 
 
+def apply_tester_patch(config, project, workspace, commits, path):
+    if (path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077
+            or path.stat().st_size > config["limits"]["max_patch_bytes"]):
+        raise ValueError("Supply a private, bounded regular Tester patch file.")
+    if "tester" not in config["projects"][project]["writable_repositories"]:
+        raise ValueError("Tester is read-only for this project.")
+    repo = workspace / "repositories/tester"
+    git(repo, "apply", "--index", "--whitespace=error", "--", str(path.absolute()))
+    changes = inspect_changes(config, workspace, commits, configured_secrets(config))
+    if set(changes) != {"tester"} or any(
+            not (file.startswith("products/" + project + "/") or file == "docs/test-cases/" + project + ".md")
+            for file in changes["tester"]):
+        raise ValueError("The patch must contain only the selected product's Tester files and case guide.")
+    return changes
+
+
+def verify_project(config, project, patch=None):
+    """Exercise the configured gate on a fresh upstream clone, with no edit or delivery."""
+    if project not in config["projects"] or not config.get("test_lock_file"):
+        raise ValueError("Verification requires a configured project and the batch lock.")
+    root = Path(config["state_dir"])
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root.is_symlink() or root.stat().st_mode & 0o077:
+        raise ValueError("Verification requires a private state directory.")
+    deadline = time.monotonic() + config["limits"]["cycle_seconds"]
+
+    def remaining():
+        seconds = int(deadline - time.monotonic())
+        if seconds <= 0:
+            raise ProcessFailure("Verification exhausted its time budget.")
+        return seconds
+
+    with lock_file(root / "maintenance.lock"):
+        private = Path(tempfile.mkdtemp(prefix="verify-" + project + "-", dir=root))
+        workspace = private / "workspace"
+        workspace.mkdir(mode=0o700)
+        token = CYCLE_DEADLINE.set(deadline)
+        diagnostics = GIT_DIAGNOSTICS.set(private / "git.log")
+        try:
+            packet = Collector(config, remaining=remaining).collect([project])
+            if packet["overview"]["queue"].get("active") or packet["overview"]["queue"].get("queued"):
+                raise Busy("Tester has an active or queued batch.")
+            task = {"project": project, "evidence": packet["projects"][project]}
+            commits = prepare_repositories({**config, "mode": "analyze"}, task, workspace)
+            private_json(private / "source-commits.json", commits)
+            changes = apply_tester_patch(config, project, workspace, commits, patch) if patch else {}
+            snapshot = source_snapshot(workspace, changes)
+            prepare_verification(workspace, changes, commits)
+            with lock_file(Path(config["test_lock_file"])):
+                receipts = verify(config, task, workspace, private, commits, remaining, changes)
+            if (inspect_changes(config, workspace, commits, configured_secrets(config)) != changes
+                    or source_snapshot(workspace, changes) != snapshot):
+                raise ValueError("Verification changed the proposed source patch.")
+            if changes:
+                private_json(private / "verified-files.json", snapshot)
+            private_json(private / "verification.json", receipts)
+            return {"status": "verified", "project": project, "verification": receipts}
+        finally:
+            GIT_DIAGNOSTICS.reset(diagnostics)
+            CYCLE_DEADLINE.reset(token)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -766,6 +1002,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor")
     commands.add_parser("status")
+    check = commands.add_parser("verify-project")
+    check.add_argument("project")
+    check.add_argument("--tester-patch", type=Path, help="Optional private product-scoped diff against Tester main")
     run = commands.add_parser("run")
     run.add_argument("--collect-only", action="store_true")
     run.add_argument("--project", action="append", help="Limit this invocation to a configured project")
@@ -779,6 +1018,8 @@ def main():
         config = load_config(args.config)
         if args.command == "doctor":
             value = doctor(config)
+        elif args.command == "verify-project":
+            value = verify_project(config, args.project, args.tester_patch)
         elif args.command == "status":
             latest = Path(config["state_dir"]) / "latest.json"
             value = read_private(latest) if latest.exists() else {"status": "never-run"}

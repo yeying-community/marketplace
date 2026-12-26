@@ -21,6 +21,7 @@ PROJECT_SK = "local-project-sk"
 AGENT_AK = "local-agent-ak"
 AGENT_SK = "local-agent-sk"
 RUN_SECRET = "local-run-secret"
+OBSERVATION_SECRET = "local-observation-secret"
 SIGNATURE_VECTOR = "fd834aae9d9ba1577e35d603aa6a6f98a66368d71628ac49b8666299097b6bf1"
 SIGNATURE_VECTOR_SECRET = "python-skill-contract-secret"
 
@@ -69,6 +70,7 @@ class ExecutionApiHandler(BaseHTTPRequestHandler):
             "query": query_items,
             "signature_valid": valid,
             "run_secret_header": self.headers.get("X-YY-Run-Secret"),
+            "observation_secret_header": self.headers.get("X-YY-Observation-Secret"),
         })
         return valid
 
@@ -141,7 +143,27 @@ class ExecutionApiHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "run": {"id": payload["run_id"], "status": "running"},
                 "run_secret": claims[claim_id]["run_secret"],
+                "observation_secret": OBSERVATION_SECRET,
             })
+            return
+
+        if path == "/api/project/execution/observe":
+            if self.headers.get("X-YY-Observation-Secret") != OBSERVATION_SECRET:
+                self._send_api_error("执行观察凭据已失效或未获授权")
+                return
+            observation = payload["observation"]
+            sequence = observation["sequence"]
+            self.server.state["observation_deliveries"].append(observation)
+            existing = self.server.state["observations"].get(sequence)
+            if existing is not None and existing != observation:
+                self._send_api_error("执行观察序号已过期或内容冲突")
+                return
+            self.server.state["observations"].setdefault(sequence, observation)
+            if not self.server.state["observation_response_dropped"]:
+                self.server.state["observation_response_dropped"] = True
+                self._drop_response()
+                return
+            self._send_json({"id": payload["run_id"], "observation_sequence": sequence})
             return
 
         if path == "/api/project/execution/report":
@@ -203,6 +225,9 @@ class ProjectApiExecutionHttpTest(unittest.TestCase):
             "report_events": {},
             "report_response_dropped": False,
             "reject_report": False,
+            "observations": {},
+            "observation_deliveries": [],
+            "observation_response_dropped": False,
         }
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
@@ -346,6 +371,33 @@ class ProjectApiExecutionHttpTest(unittest.TestCase):
         self.assertEqual(saved["last_report_rejection"]["message"], "执行身份已失效或未获授权")
         self.assertTrue(saved["last_report_rejection"]["terminal"])
         self.assertEqual(self.state_path.stat().st_mode & 0o777, 0o600)
+
+    def test_signed_http_stop_receipt_recovers_after_the_server_drops_its_response(self):
+        project_api.write_execution_state(self.state_path, {"task_id": 12, "run_id": 34, "run_secret": None,
+            "observation_secret": OBSERVATION_SECRET, "observation_sequence": 0})
+        usage_path, stop_path = self.root / "usage.json", self.root / "stop.json"
+        usage_path.write_text('{"task_id":12,"run_id":34,"usage":{"total_tokens":15,"cost_microusd":null},"final":true}')
+        stop_path.write_text('{"reason":"project_paused","host_interrupt":"unavailable","process_group_exited":true,"exit_code":-15}')
+        usage_path.chmod(0o600)
+        stop_path.chmod(0o600)
+        result = self.run_cli("execution-observe", "--task-id", "12", "--run-id", "34", "--state", str(self.state_path),
+            "--usage-file", str(usage_path), "--stop-file", str(stop_path))
+        self.assertNotEqual(result.returncode, 0)
+        saved = project_api.read_execution_state(self.state_path)
+        self.assertEqual(len(saved["observation_outbox"]), 1)
+        self.assertEqual(saved["observation_sequence"], 0)
+        pending = saved["observation_outbox"][0]
+        self.assertTrue(pending["usage_final"])
+        retried = self.run_cli("execution-observe", "--task-id", "12", "--run-id", "34", "--state", str(self.state_path), "--retry")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        deliveries = self.server.state["observation_deliveries"]
+        self.assertEqual(deliveries, [pending, pending])
+        self.assertEqual(len(self.server.state["observations"]), 1)
+        self.assertEqual(project_api.read_execution_state(self.state_path)["observation_outbox"], [])
+        requests = self.server.state["requests"]
+        self.assertTrue(all(item["signature_valid"] for item in requests))
+        self.assertTrue(all(item["observation_secret_header"] == OBSERVATION_SECRET for item in requests))
+        self.assertNotIn(OBSERVATION_SECRET, result.stdout + result.stderr + retried.stdout + retried.stderr)
 
     def test_claim_recovers_if_run_secret_cannot_be_saved_after_server_accepts_claim(self):
         claim_id = "persisted-claim-request"

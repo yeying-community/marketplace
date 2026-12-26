@@ -20,7 +20,7 @@ Connect findings to a project, case ID or spec location, run ID, mode, and avail
 
 ## Bounded maintenance
 
-For a headless or scheduler-compatible invocation, read [maintenance operations](references/maintenance.md). `python3 scripts/maintenance.py --config <private-json> run` executes one bounded cycle and exits. It does not install or enable a scheduler. `--collect-only` captures evidence without invoking a model. `doctor` checks prerequisites and `status` reads the latest receipt.
+For a headless or scheduler-compatible invocation, read [maintenance operations](references/maintenance.md). `python3 scripts/maintenance.py --config <private-json> run` executes one bounded cycle and exits. It does not install or enable a scheduler. `--collect-only` captures evidence without invoking a model. `verify-project <project>` runs the configured E2E gate on current community main without model or delivery. `doctor` checks prerequisites and `status` reads the latest receipt.
 
 The controller keeps analysis, repository edits, configured verification and GitHub publication separate. The default mode is analysis. Repair mode uses independent clones and Linux bubblewrap. Existing checkouts, deployments, host configuration and middleware stay untouched. `repositories` describes the complete product dependency closure, while `writable_repositories` limits where the model may edit. Preserve the user's authorization scope when configuring repair and delivery. A read-only Tester token grants no run-trigger, code-write or GitHub permissions.
 

@@ -51,8 +51,37 @@ class ConfigurationTests(TemporaryTests):
         config = self.load()
         self.assertEqual(config["mode"], "analyze")
         self.assertFalse(config["delivery"].get("enabled", False))
+        self.assertFalse(config["notifications"]["enabled"])
         self.assertEqual(config["state_dir"], str(self.root / "state"))
         self.assertEqual(config["limits"]["failure_projects_per_run"], 1)
+
+    def test_enabled_feishu_notifications_require_a_private_webhook_file(self):
+        self.config["notifications"] = {"enabled": True, "feishu_config": "feishu.env", "deployer_common": "common.sh"}
+        with self.assertRaises(ValueError):
+            self.load()
+        webhook = self.root / "feishu.env"
+        webhook.write_text("TESTER_FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/fixture\n")
+        webhook.chmod(0o600)
+        common = self.root / "common.sh"
+        common.write_text("# shared notify entrypoint\n")
+        self.assertEqual(self.load()["notifications"]["feishu_config"], str(webhook))
+        self.assertEqual(self.load()["notifications"]["deployer_common"], str(common))
+
+    def test_enabled_feishu_notifications_reject_insecure_or_symlinked_files(self):
+        webhook = self.root / "feishu.env"
+        webhook.write_text("TESTER_FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/fixture\n")
+        webhook.chmod(0o644)
+        common = self.root / "common.sh"
+        common.write_text("# shared notify entrypoint\n")
+        self.config["notifications"] = {"enabled": True, "feishu_config": str(webhook), "deployer_common": str(common)}
+        with self.assertRaises(ValueError):
+            self.load()
+        webhook.chmod(0o600)
+        link = self.root / "feishu-link.env"
+        link.symlink_to(webhook)
+        self.config["notifications"]["feishu_config"] = str(link)
+        with self.assertRaises(ValueError):
+            self.load()
 
     def test_default_configuration_uses_the_yeying_tester_directory(self):
         self.assertEqual(maintenance.DEFAULT_CONFIG, Path.home() / ".config/yeying/tester/maintenance.json")
@@ -147,6 +176,18 @@ class FilesystemTests(TemporaryTests):
         with lock_file(target):
             pass
 
+    def test_only_a_requested_bounded_wait_retries_the_batch_lock(self):
+        path = self.root / "batch.lock"
+        with patch("maintenance.fcntl.flock", side_effect=[BlockingIOError(), None]) as acquire, \
+                patch("maintenance.time.sleep") as sleep:
+            with lock_file(path, wait_seconds=30):
+                self.assertEqual(acquire.call_count, 2)
+            sleep.assert_called_once_with(5)
+        with lock_file(path):
+            with self.assertRaises(Busy):
+                with lock_file(path, wait_seconds=0.01):
+                    self.fail("Acquired an already-held lock")
+
     def test_lock_does_not_follow_symlinks(self):
         original = self.root / "original"
         original.write_text("keep")
@@ -183,6 +224,22 @@ class FilesystemTests(TemporaryTests):
 
 
 class ResultTests(TemporaryTests):
+    def test_unrelated_fork_work_blocks_only_a_publication_that_changes_that_repository(self):
+        commits = {
+            "chat": {"fork_has_unrelated": False},
+            "tester": {"fork_has_unrelated": True},
+            "router": {"fork_has_unrelated": False},
+        }
+        self.assertEqual(maintenance.pending_fork_repositories(commits, {"chat": ["src/app.ts"]}), [])
+        self.assertEqual(maintenance.pending_fork_repositories(commits, {"tester": ["products/chat/tests/app.spec.ts"]}), ["tester"])
+        self.assertEqual(maintenance.pending_fork_repositories(commits, {"chat": ["src/app.ts"], "tester": ["products/chat/tests/app.spec.ts"]}), ["tester"])
+
+    def test_pending_fork_history_distinguishes_maintenance_commits_from_user_work(self):
+        self.assertEqual(maintenance.classify_pending_fork_commits(""), (False, False))
+        self.assertEqual(maintenance.classify_pending_fork_commits("test: fix case\n\n[tester-maintenance:abc]\x00"), (True, False))
+        pending = "test: fix case\n\n[tester-maintenance:abc]\x00docs: update project\n"
+        self.assertEqual(maintenance.classify_pending_fork_commits(pending), (True, True))
+
     def test_result_contract_is_validated_independently_of_the_model(self):
         self.assertEqual(validate_result(result())["classification"], "test")
         for value in ([], {"status": "changed"}, result(status="invented"), result(evidence="not-an-array"), result(status="changed", evidence=[])):
@@ -316,6 +373,78 @@ class PatchTests(TemporaryTests):
 
     def inspect(self):
         return inspect_changes(self.config, self.workspace, self.commits)
+
+    def test_controller_commits_only_after_verification_and_records_the_remote_head(self):
+        # Local Git with a stand-in for the external GitHub adapter. No network or credentials.
+        import shutil
+        wrapper = self.root / "github/scripts/github_delivery.py"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(
+            "import pathlib,subprocess,sys\n"
+            "p=pathlib.Path(__file__).parent/'dry'\n"
+            "if '--dry-run' in sys.argv: p.touch()\n"
+            "else:\n"
+            " assert p.is_file()\n"
+            " subprocess.run(['git','update-ref','refs/remotes/origin/main','HEAD'],check=True)\n"
+            " print('https://github.com/community/tester/pull/42')\n")
+        auth = self.root / "empty.toml"
+        auth.touch(mode=0o600)
+        cfg = {**self.config, "mode": "repair", "agent": {}, "fork_owner": "member", "state_dir": str(self.root),
+               "projects": {"node": {"writable_repositories": ["tester"], "checks": [
+                   {"kind": "e2e", "runner": "local-source", "result_file": "output/node.json",
+                    "repository": "tester", "argv": ["fixture"]}]}},
+               "delivery": {"enabled": True, "github_config": str(auth), "github_skill": str(self.root / "github")}}
+        task = {"project": "node", "kind": "failure", "fingerprint": "abc", "evidence": {}}
+        self.commits["tester"]["upstream"] = "community/tester"
+
+        def prepare(config, task, workspace):
+            shutil.copytree(self.repo, workspace / "repositories/tester")
+            return self.commits
+
+        def agent(config, workspace, private, commits, phase, *args, **kwargs):
+            if phase == "analysis":
+                return result(), {}
+            target = workspace / "repositories/tester/products/node/tests/api.spec.ts"
+            target.write_text(target.read_text() + "// additional coverage\n")
+            return result(status="changed"), {}
+
+        def check(config, project, workspace, *args):
+            self.assertFalse((wrapper.parent / "dry").exists())
+            path = workspace / "output/node.json"
+            private_json(path, {"status": "passed", "cases": [executed_case()]})
+            # A same-tick fixture write on Linux may inherit the previous kernel clock tick.
+            now = time.time_ns()
+            os.utime(path, ns=(now, now))
+            return {"exit_code": 0}
+
+        with patch("maintenance.prepare_repositories", side_effect=prepare), \
+                patch("maintenance.run_agent", side_effect=agent), patch("maintenance.configured_secrets", return_value=[]), \
+                patch("maintenance_local.run_local", side_effect=check), patch("maintenance.existing_delivery_pr", return_value=None):
+            outcome = maintenance.process_task(cfg, task, self.root, lambda: 900)
+        directory = self.root / "node-failure"
+        repo = directory / "workspace/repositories/tester"
+        self.assertEqual(outcome["status"], "published")
+        self.assertEqual(outcome["verification"][0]["passed"], 1)
+        self.assertEqual(outcome["repositories"]["tester"]["commit"], maintenance.git(repo, "rev-parse", "origin/main"))
+        self.assertEqual(read_private(directory / "delivery-receipt.json")["repositories"], outcome["repositories"])
+        self.assertIn("[tester-maintenance:abc]", maintenance.git(repo, "log", "-1", "--format=%B"))
+
+    def test_operator_patch_is_private_and_product_scoped(self):
+        self.config["projects"] = {key: {"writable_repositories": ["tester"]} for key in ("book", "node")}
+        self.spec.write_text(self.spec.read_text() + "// new scenario\n")
+        diff = self.root / "case.patch"
+        diff.write_text(self.git("diff") + "\n")
+        self.git("restore", "--", str(self.spec))
+        diff.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "private"):
+            maintenance.apply_tester_patch(self.config, "node", self.workspace, self.commits, diff)
+        diff.chmod(0o600)
+        with patch.object(maintenance, "configured_secrets", return_value=()):
+            with self.assertRaisesRegex(ValueError, "selected product"):
+                maintenance.apply_tester_patch(self.config, "book", self.workspace, self.commits, diff)
+            self.git("restore", "--staged", "--worktree", "--", str(self.spec))
+            self.assertEqual(maintenance.apply_tester_patch(self.config, "node", self.workspace, self.commits, diff),
+                             {"tester": ["products/node/tests/api.spec.ts"]})
 
     def test_legitimate_source_and_case_documentation_are_detected(self):
         self.spec.write_text(self.spec.read_text() + "// independent read verifies persisted user state\n")
@@ -462,6 +591,58 @@ class ProcessTests(TemporaryTests):
 
 
 class RepositoryPreparationTests(TemporaryTests):
+    def test_unrelated_pending_fork_does_not_block_read_only_or_unmodified_repository_preparation(self):
+        sources = {name: self.root / "sources" / name for name in ("chat", "tester")}
+        urls = {name: f"https://github.com/yeying-community/{name}.git" for name in sources}
+        upstream_heads = {name: ("a" if name == "chat" else "c") * 40 for name in sources}
+        fork_head = "b" * 40
+        config = {
+            "mode": "repair",
+            "fork_owner": "liuppx",
+            "delivery": {},
+            "projects": {"chat": {"repositories": ["chat", "tester"], "writable_repositories": ["chat", "tester"]}},
+            "source_repositories": {name: str(path) for name, path in sources.items()},
+        }
+        calls = []
+        fetched = {}
+        fetch_calls = []
+
+        def fetch(repo, remote, remote_url):
+            fetched[repo] = remote
+            fetch_calls.append((repo.name, remote))
+            return remote_url
+
+        def command(repo, *arguments, **kwargs):
+            calls.append((repo, *arguments))
+            name = repo.name
+            if arguments == ("remote",):
+                return "origin\nupstream"
+            if arguments == ("remote", "get-url", "upstream"):
+                return urls[name]
+            if arguments == ("rev-parse", "FETCH_HEAD"):
+                return fork_head if fetched.get(repo) == "origin" else upstream_heads[name]
+            if name == "tester" and arguments == ("log", "--format=%B%x00", f"{upstream_heads['tester']}..{fork_head}"):
+                return "test(project): correlate audit failures\n\n[unrelated-user-work]\x00"
+            if arguments == ("rev-parse", f"{upstream_heads[name]}^{{tree}}"):
+                return ("d" if name == "tester" else "e") * 40
+            if arguments == ("rev-parse", f"{fork_head}^{{tree}}"):
+                return "f" * 40
+            if arguments == ("rev-parse", "HEAD^{tree}"):
+                return ("d" if name == "tester" else "e") * 40
+            if arguments == ("rev-parse", "upstream/main"):
+                return upstream_heads[name]
+            return ""
+
+        with patch("maintenance.git", side_effect=command), patch("maintenance.fetch_github_main", side_effect=fetch):
+            receipt = maintenance.prepare_repositories(config, {"project": "chat", "fingerprint": "task"}, self.root / "workspace")
+
+        self.assertEqual(receipt["tester"]["head"], upstream_heads["tester"])
+        self.assertTrue(receipt["tester"]["fork_has_unrelated"])
+        self.assertFalse(receipt["tester"]["pending_maintenance"])
+        self.assertEqual(receipt["chat"]["head"], upstream_heads["chat"])
+        self.assertFalse(receipt["chat"]["fork_has_unrelated"])
+        self.assertEqual(fetch_calls, [("chat", "upstream"), ("chat", "origin"), ("tester", "upstream"), ("tester", "origin")])
+
     def test_successful_ssh_transport_is_preserved(self):
         url = "git@github.com:yeying-community/node.git"
         with patch("maintenance.git", return_value="") as command:
@@ -532,6 +713,17 @@ class ControllerTests(TemporaryTests):
         self.config = {"state_dir": str(self.root / "state"), "tester_config": str(self.root / "tester.json"),
                        "mode": "analyze", "agent": {}, "limits": dict(maintenance.DEFAULT_LIMITS), "projects": {"node": {}}}
         self.task = {"project": "node", "kind": "failure", "fingerprint": "fingerprint", "evidence": {}}
+
+    def test_a_failed_batch_is_not_resolved_by_an_empty_repair_or_pending_pr(self):
+        self.config["mode"] = "repair"
+        self.config["projects"]["node"]["writable_repositories"] = ["tester"]
+        finding = {**result(), "status": "analyzed", "classification": "test"}
+        pending = {**finding, "status": "no_change", "summary": "Pending PR and rerun."}
+        with patch("maintenance.prepare_repositories", return_value={}), \
+                patch("maintenance.run_agent", side_effect=[(finding, {}), (pending, {})]):
+            outcome = maintenance.process_task(self.config, self.task, self.root, lambda: 900)
+        self.assertEqual(outcome["status"], "blocked")
+        self.assertEqual(read_private(self.root / "node-failure/workspace/analysis.json"), finding)
 
     def test_busy_test_queue_captures_evidence_without_running_a_model(self):
         packet = {"overview": {"queue": {"active": {"id": "test-batch"}, "queued": 0}}}

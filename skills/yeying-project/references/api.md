@@ -32,6 +32,9 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `status` | `POST /api/project/task/update` | 项目范围 |
 | `file-info` | `GET /api/project/task/filedetail` | 项目范围 |
 | `download` | `GET /api/project/task/filedown` | 项目范围 |
+| `execution-inbox` | `GET /api/project/execution/workbench` | Regular profile, explicit project ID, visible personal task rows |
+| `execution-review` | `GET /api/project/execution/one?task_id=…&view=review` | Restricted profile by default, explicit `--profile project` for regular credentials |
+| `execution-follow-up` | `POST /api/project/execution/followup` | Regular profile, project or task lead, set only, both revisions required |
 | `execution-one` | `GET /api/project/task/one` and `/api/project/execution/one` | Agent profile with `agent_execution` scope |
 | `execution-request` | `POST /api/project/execution/request` | Project profile and task edit permission |
 | `execution-claim` | `POST /api/project/execution/claim` | Agent profile with `agent_execution` scope; saves run secret locally |
@@ -41,7 +44,7 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 
 The server treats the token as its owner's signed authentication method and reuses the same business permissions as the Web API. It additionally verifies token project bindings, current project membership, active user state, and task visibility.
 
-The `agent_execution` scope is restrictive. It allows only task context and execution reads, reading a task dialog when both its task ID and dialog ID match, `claim`, and `report`. The server rejects task edits, run creation, workflow transitions, comments, file cabinet access, and other API paths for such a token. Use the regular Project profile for permitted task writes and evidence association.
+The `agent_execution` scope is restrictive. It allows only task context and execution reads, reading a task dialog when both its task ID and dialog ID match, `claim`, `report`, and bounded `observe`. The server rejects inbox reads, follow-up writes, task edits, run creation, workflow transitions, comments, file cabinet access, and other API paths for such a token. Use the regular Project profile for permitted task writes and evidence association.
 
 For `POST /api/project/task/add`, an AK/SK-authenticated request that omits the `owner` key defaults the task owner to the user who issued the current automation token. An explicitly supplied owner is preserved and validated as a Project member. An explicit empty owner array means intentionally unassigned and is not replaced by the token owner. This default applies only when the request carries an authenticated automation token; ordinary Web requests keep their existing behavior. Deploy this server behavior before releasing a `yeying-project` client that omits `owner` by default.
 
