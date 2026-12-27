@@ -1,0 +1,4 @@
+interface:
+  display_name: "YeYing Deployer"
+  short_description: "Inspect service logs and track production findings"
+  default_prompt: "Use $yeying-deployer to inspect this host's configured services, report redacted findings and track authorized Project audits."

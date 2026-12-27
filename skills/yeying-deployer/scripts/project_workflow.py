@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synchronize YeYing Ops findings with human-audited Project tasks."""
+"""Synchronize YeYing Deployer findings with human-audited Project tasks."""
 
 from __future__ import annotations
 
@@ -32,6 +32,9 @@ def project_settings(config: dict[str, Any]) -> dict[str, Any]:
     value = config.get("project", {})
     if not isinstance(value, dict):
         raise ProjectWorkflowError("project configuration must be an object")
+    for key in ("enabled", "required"):
+        if key in value and not isinstance(value[key], bool):
+            raise ProjectWorkflowError(f"project.{key} must be a boolean")
     return value
 
 
@@ -46,7 +49,7 @@ def project_client_path(config: dict[str, Any], settings: dict[str, Any]) -> Pat
     path = path.resolve()
     if not path.is_file():
         raise ProjectWorkflowError(
-            f"yeying-project client not found: {path}; install yeying-project beside yeying-ops or set project.client"
+            f"yeying-project client not found: {path}; install yeying-project beside yeying-deployer or set project.client"
         )
     return path
 
@@ -127,7 +130,7 @@ def digest_json(value: Any) -> str:
 
 def load_summary(config: dict[str, Any], target_date: dt.date) -> list[dict[str, Any]]:
     results_dir = analyze_errors.config_path(
-        config, "results_dir", Path("~/.yeying/skills/ops/runtime/results").expanduser()
+        config, "results_dir", analyze_errors.default_runtime(config) / "results"
     )
     path = results_dir / target_date.isoformat() / "summary.json"
     if not path.is_file():
@@ -155,6 +158,7 @@ def load_result(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def finding_marker(finding_id: str) -> str:
+    # Existing Project tasks and audit decisions use the original protocol identifier.
     return f"[yeying-ops:finding:{finding_id}]"
 
 
@@ -571,7 +575,7 @@ def sync(config: dict[str, Any], target_date: dt.date, dry_run: bool = False) ->
     if not settings.get("project_id"):
         raise ProjectWorkflowError("project.project_id is required when Project synchronization is enabled")
     client = ProjectClient(config, settings)
-    state_db = analyze_errors.config_path(config, "state_db", Path("~/.yeying/skills/ops/runtime/state.db").expanduser())
+    state_db = analyze_errors.config_path(config, "state_db", analyze_errors.default_runtime(config) / "state.db")
     connection = analyze_errors.open_database(state_db)
     created_or_updated = []
     reconciled = []

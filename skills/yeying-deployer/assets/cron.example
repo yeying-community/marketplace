@@ -1,0 +1,4 @@
+# User crontab. Use the host timezone and select one scheduler only.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-deployer/scripts/run_analyzer.sh" >> /opt/logs/yeying-deployer/scheduler.log 2>&1

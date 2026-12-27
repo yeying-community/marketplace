@@ -83,11 +83,22 @@ class ErrorGroup:
 
 
 def default_config_path() -> Path:
-    explicit = os.environ.get("YEYING_OPS_CONFIG")
+    explicit = os.environ.get("YEYING_DEPLOYER_CONFIG") or os.environ.get("YEYING_OPS_CONFIG") or os.environ.get("ANALYZER_CONFIG")
     if explicit:
         return Path(explicit).expanduser()
-    user_config = Path("~/.yeying/skills/ops/config.json").expanduser()
-    return user_config if user_config.exists() else SCRIPT_DIR / "analyzer.conf"
+    current = Path("~/.yeying/skills/deployer/config.json").expanduser()
+    for path in (current, Path("~/.yeying/skills/ops/config.json").expanduser(), SCRIPT_DIR / "analyzer.conf"):
+        if path.exists():
+            return path
+    return current
+
+
+def default_runtime(config: dict[str, Any]) -> Path:
+    # Configurations without explicit storage paths must keep their previous database.
+    legacy = Path("~/.yeying/skills/ops").expanduser()
+    if config.get("__config_dir") == str(legacy.resolve()):
+        return legacy / "runtime"
+    return Path("~/.yeying/skills/deployer/runtime").expanduser()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -110,6 +121,13 @@ def load_config(path: Path) -> dict[str, Any]:
         raise RuntimeError(f"invalid JSON config: {path}: {exc}") from exc
     if not isinstance(config, dict):
         raise RuntimeError("config root must be an object")
+    if config.get("sandbox", "read-only") != "read-only":
+        raise RuntimeError("yeying-deployer requires sandbox=read-only")
+    command = config.get("codex_command", "codex")
+    if not isinstance(command, str) or not command.strip():
+        raise RuntimeError("codex_command must be an executable name or path")
+    if "/" in command:
+        config["codex_command"] = str(path.parent / Path(command).expanduser())
     config["__config_dir"] = str(path.parent)
     config["__config_path"] = str(path)
     return config
@@ -156,8 +174,6 @@ def discover_deploy_dir(deploy_root: Path, module: str) -> Path | None:
 
 
 def iter_modules(config: dict[str, Any], requested: list[str] | None) -> list[str]:
-    if requested:
-        return list(dict.fromkeys(requested))
     modules_file = config_path(config, "modules_file", SCRIPT_DIR / "modules.conf")
     if not modules_file.exists():
         raise RuntimeError(f"modules file does not exist: {modules_file}")
@@ -165,10 +181,29 @@ def iter_modules(config: dict[str, Any], requested: list[str] | None) -> list[st
     for line in modules_file.read_text(encoding="utf-8").splitlines():
         value = line.strip()
         if value and not value.startswith("#"):
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value):
+                raise RuntimeError(f"invalid module name in {modules_file}")
             modules.append(value)
     if not modules:
         raise RuntimeError(f"modules file is empty: {modules_file}")
-    return list(dict.fromkeys(modules))
+    if requested and set(requested).difference(modules):
+        raise RuntimeError("--module must name a module in the configured list")
+    return list(dict.fromkeys(requested or modules))
+
+
+def log_source(deploy_root: Path, module: str, log_name: str) -> tuple[Path | None, str]:
+    """Resolve the active deployment first, then confine log reads to it."""
+    if Path(log_name).is_absolute() or ".." in Path(log_name).parts:
+        raise ValueError("error_log_name must be relative to the module")
+    deploy_dir = discover_deploy_dir(deploy_root, module)
+    if deploy_dir is None:
+        return None, "missing_deploy_dir"
+    path = deploy_dir / log_name
+    if not path.resolve().is_relative_to(deploy_dir.resolve()):
+        return path, "invalid_log_path"
+    if not path.is_file():
+        return path, "missing_log"
+    return path, "ready" if os.access(path, os.R_OK) else "unreadable_log"
 
 
 def sanitize_for_model(text: str) -> str:
@@ -288,9 +323,14 @@ def ensure_column(connection: sqlite3.Connection, table: str, name: str, declara
         connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 
-def open_database(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
+def open_database(path: Path, *, dry_run: bool = False) -> sqlite3.Connection:
+    if dry_run and path.is_file():
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        connection.row_factory = sqlite3.Row
+        return connection
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(":memory:" if dry_run else path, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 30000")
     connection.execute("PRAGMA journal_mode = WAL")
@@ -618,10 +658,23 @@ def write_result(results_dir: Path, target_date: dt.date, group: ErrorGroup, res
     return target
 
 
-def write_summary(results_dir: Path, target_date: dt.date, summary: list[dict[str, Any]]) -> None:
+def write_summary(results_dir: Path, target_date: dt.date, summary: list[dict[str, Any]],
+                  sources: dict[str, str] | None = None) -> None:
     target_dir = results_dir / target_date.isoformat()
     atomic_write(target_dir / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     lines = [f"# ERROR 根因分析 {target_date.isoformat()}", ""]
+    if sources:
+        readable = sum(status == "ready" for status in sources.values())
+        coverage = "全部可读" if readable == len(sources) else "覆盖不完整"
+        lines.extend([f"登记项目日志 {readable}/{len(sources)}，{coverage}。", "",
+                      "| 项目 | 读取状态 | 错误次数 |", "| --- | --- | --- |"])
+        occurrences = dict.fromkeys(sources, 0)
+        for item in summary:
+            occurrences[item["module"]] += item.get("occurrences", 0)
+        for module, status in sources.items():
+            count = occurrences[module] if status == "ready" else "未核实"
+            lines.append(f"| {module} | {status} | {count} |")
+        lines.append("")
     for item in summary:
         fingerprint = str(item.get("fingerprint", ""))
         identity = f" / `{fingerprint[:12]}`" if fingerprint else ""
@@ -647,7 +700,7 @@ def exclusive_lock(path: Path, blocking: bool = False) -> Iterator[None]:
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError as exc:
-            raise RuntimeError(f"another yeying-ops run holds lock: {path}") from exc
+            raise RuntimeError(f"another yeying-deployer run holds lock: {path}") from exc
         yield
     finally:
         if fcntl is not None:
@@ -656,13 +709,13 @@ def exclusive_lock(path: Path, blocking: bool = False) -> Iterator[None]:
         stream.close()
 
 
-def analyze(config: dict[str, Any], args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+def analyze(config: dict[str, Any], args: argparse.Namespace, *, target_date: dt.date | None = None) -> tuple[int, dict[str, Any]]:
     timezone = get_timezone(config)
-    target_date = local_date(config, args.date)
+    target_date = target_date or local_date(config, args.date)
     modules = iter_modules(config, args.module)
-    state_db = config_path(config, "state_db", Path("~/.yeying/skills/ops/runtime/state.db").expanduser())
-    results_dir = config_path(config, "results_dir", Path("~/.yeying/skills/ops/runtime/results").expanduser())
-    work_dir = config_path(config, "work_dir", Path("~/.yeying/skills/ops/runtime/work").expanduser())
+    state_db = config_path(config, "state_db", default_runtime(config) / "state.db")
+    results_dir = config_path(config, "results_dir", default_runtime(config) / "results")
+    work_dir = config_path(config, "work_dir", default_runtime(config) / "work")
     prompt_file = config_path(config, "prompt_file", DEFAULT_PROMPT)
     schema_file = config_path(config, "schema_file", DEFAULT_SCHEMA)
     deploy_root = config_path(config, "deploy_root", Path("deploy"))
@@ -674,25 +727,29 @@ def analyze(config: dict[str, Any], args: argparse.Namespace) -> tuple[int, dict
     error_log_name = str(config.get("error_log_name", "logs/error.log"))
     include_undated = bool(config.get("include_undated_lines", True))
 
-    work_dir.mkdir(parents=True, exist_ok=True)
-    connection = open_database(state_db)
+    if not args.dry_run:
+        work_dir.mkdir(parents=True, exist_ok=True)
+    connection = open_database(state_db, dry_run=args.dry_run)
     summary: list[dict[str, Any]] = []
+    sources = {}
     analyzed = 0
     input_chars = 0
     try:
         for module in modules:
-            deploy_dir = discover_deploy_dir(deploy_root, module)
-            if deploy_dir is None:
-                summary.append({"module": module, "status": "missing_deploy_dir", "occurrences": 0, "reason": str(deploy_root)})
+            error_log, source_status = log_source(deploy_root, module, error_log_name)
+            sources[module] = source_status
+            if source_status != "ready" or error_log is None:
+                summary.append({"module": module, "status": source_status, "occurrences": 0, "reason": str(error_log or deploy_root)})
                 continue
-            error_log = deploy_dir / error_log_name
-            if not error_log.exists():
-                summary.append({"module": module, "status": "missing_log", "occurrences": 0, "reason": str(error_log)})
-                continue
-            stat = error_log.stat()
             historical = args.date is not None
-            start_offset = 0 if historical else cursor_offset(connection, module, error_log, stat)
-            lines, end_offset, final_stat = read_log_chunk(error_log, start_offset)
+            try:
+                stat = error_log.stat()
+                start_offset = 0 if historical else cursor_offset(connection, module, error_log, stat)
+                lines, end_offset, final_stat = read_log_chunk(error_log, start_offset)
+            except OSError:
+                sources[module] = "unreadable_log"
+                summary.append({"module": module, "status": "unreadable_log", "occurrences": 0, "reason": str(error_log)})
+                continue
             new_groups = group_error_lines(module, lines, target_date, timezone, samples_per_group, sample_chars, include_undated)
             if args.dry_run:
                 groups = new_groups
@@ -740,29 +797,31 @@ def analyze(config: dict[str, Any], args: argparse.Namespace) -> tuple[int, dict
                     upsert_group(connection, group, "success", result_path=str(result_path), target_date=target_date, category=category)
                     summary.append({"module": module, "fingerprint": group.fingerprint, "finding_id": group.fingerprint, "status": "success", "occurrences": group.occurrences, "summary": result["summary"], "severity": result["severity"], "category": category, "confidence": result["confidence"], "result_path": str(result_path)})
                 except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
-                    upsert_group(connection, group, "failed", last_error=str(exc), increment_attempt=True)
-                    summary.append({"module": module, "fingerprint": group.fingerprint, "status": "failed", "occurrences": group.occurrences, "reason": str(exc)})
+                    reason = sanitize_for_model(str(exc))[:2000]
+                    upsert_group(connection, group, "failed", last_error=reason, increment_attempt=True)
+                    summary.append({"module": module, "fingerprint": group.fingerprint, "status": "failed", "occurrences": group.occurrences, "reason": reason})
                 finally:
                     result_file.unlink(missing_ok=True)
                 connection.commit()
                 analyzed += 1
                 input_chars += group_chars
-        write_summary(results_dir, target_date, summary)
+        if not args.dry_run:
+            write_summary(results_dir, target_date, summary, sources)
     finally:
         connection.close()
     counts: dict[str, int] = {}
     for item in summary:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
-    output = {"date": target_date.isoformat(), "dry_run": args.dry_run, "total_groups": len(summary), "status_counts": counts}
-    failed_statuses = {"failed", "missing_deploy_dir", "missing_log"}
-    return (1 if any(item["status"] in failed_statuses for item in summary) else 0), output
+    output = {"date": target_date.isoformat(), "dry_run": args.dry_run, "total_groups": len(summary), "status_counts": counts, "sources": sources}
+    failed = "failed" in counts or any(status != "ready" for status in sources.values())
+    return (1 if failed else 0), output
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         config = load_config(args.config)
-        state_db = config_path(config, "state_db", Path("~/.yeying/skills/ops/runtime/state.db").expanduser())
+        state_db = config_path(config, "state_db", default_runtime(config) / "state.db")
         lock_file = config_path(config, "lock_file", state_db.with_suffix(".lock"))
         manager = contextlib.nullcontext() if args.no_lock else exclusive_lock(lock_file)
         with manager:

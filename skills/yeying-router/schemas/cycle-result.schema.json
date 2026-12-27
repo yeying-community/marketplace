@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "YeYing Router model catalog scheduled cycle result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "outcome",
+    "summary",
+    "migration_version",
+    "providers",
+    "scanned_providers",
+    "models",
+    "search_queries",
+    "sources",
+    "tests",
+    "blockers"
+  ],
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "no_change",
+        "candidate_found",
+        "prepared",
+        "blocked"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "migration_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scanned_providers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "search_queries": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "provider_id",
+          "url",
+          "checked_at",
+          "claim"
+        ],
+        "properties": {
+          "provider_id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "claim": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "command",
+          "exit_code",
+          "summary"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 1000
+      }
+    }
+  }
+}

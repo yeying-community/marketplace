@@ -1,0 +1,4 @@
+# Replace with the modules deployed on this host, one per line.
+router
+# chat
+# warehouse

@@ -1,12 +1,12 @@
 {
   "timezone": "Asia/Shanghai",
-  "deploy_root": "deploy",
+  "deploy_root": "/opt/deploy",
   "modules_file": "modules.conf",
   "error_log_name": "logs/error.log",
   "state_db": "runtime/state.db",
   "results_dir": "runtime/results",
   "work_dir": "runtime/work",
-  "lock_file": "runtime/yeying-ops.lock",
+  "lock_file": "runtime/yeying-deployer.lock",
   "codex_command": "codex",
   "sandbox": "read-only",
   "ignore_user_config": true,
@@ -19,6 +19,11 @@
   "timeout_seconds": 300,
   "retry_after_seconds": 3600,
   "include_undated_lines": true,
+  "notifications": {
+    "enabled": false,
+    "script": "",
+    "scenario": "monitor_service"
+  },
   "project": {
     "enabled": false,
     "required": false,

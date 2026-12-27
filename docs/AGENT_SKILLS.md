@@ -53,7 +53,7 @@ yeying-<scope>
 - 全部小写，使用 kebab-case，只包含小写字母、数字和连字符。
 - 目录名、`SKILL.md` frontmatter 的 `name`、文档引用和 `$skill-name` 调用名必须一致。
 - 名称控制在 64 个字符以内；不使用阶段、版本、人名或临时项目代号。
-- 产品 slug 采用社区产品的稳定英文名，例如 `chat`、`knowledge`、`warehouse`、`project`、`node`、`router`、`agent`、`marketplace`、`wallet`。
+- 产品 slug 采用社区产品的稳定英文名，例如 `chat`、`knowledge`、`warehouse`、`project`、`node`、`router`、`agent`、`marketplace`、`deployer`、`wallet`。
 - 不使用 `product`、`general`、`common`、`all` 这类泛 scope 承载多个产品的执行规则；通用概念沉淀到文档或引用模板，产品落地拆到对应产品 skill。
 - 横向流程 scope 只用于明确的非产品工作流，例如 `docs`、`release`、`ops`、`security`、`identity`。
 - 初期按一个产品一个 skill 管理；同一产品内的 Tool、MCP、Agent、部署、运维等能力优先放在该产品 skill 的正文或 `references/` 中，避免过早拆成多个 skill。
@@ -79,6 +79,8 @@ yeying-<scope>
 | `yeying-project` | 通过 Project 标准 API 管理研发任务生命周期、文档收口、摘要归档并同步文件柜文档 |
 | `yeying-warehouse` | 按统一契约推进 Warehouse Tool 化、MCP 接入和 Agent 编排 |
 | `yeying-github` | 为个人 `main` 到社区 `upstream/main` 的 PR 采集发布前审查证据、读取反馈与 CI 状态，并按既有配置发布和管理 PR |
+| [`yeying-router`](../skills/yeying-router/README_CN.md) | 手动或定期核验供应商模型目录，生成增量快照和版本化 migration，测试通过后用 `yeying-github` 提交 PR |
+| [`yeying-deployer`](../skills/yeying-deployer/README_CN.md) | 逐台部署社区项目日志巡检，生成本机分析报告，按配置发送飞书日报并跟踪 Project 人工审计和修复任务 |
 
 GitHub 发布前审查、PR 反馈跟踪、状态语义和开源参考见 [GitHub 审查与 PR 反馈方案](GITHUB_REVIEW_PROPOSAL.md)。具体命令以 [yeying-github 使用说明](../skills/yeying-github/README_CN.md) 为准。
 

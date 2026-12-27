@@ -1,0 +1,4 @@
+127.0.0.1 localhost
+::1 localhost
+# TestVerifyDeepSeekAnthropicUsesAnthropicKeyHeader mocks HTTP after validating the hostname.
+192.0.2.1 api.deepseek.com
