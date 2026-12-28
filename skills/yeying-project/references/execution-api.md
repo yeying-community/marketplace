@@ -45,7 +45,7 @@ python3 scripts/project_api.py execution-review --task-id 123 --profile project
 4. `execution-claim --task-id --run-id --supervised` 使用受限令牌领取。Token 或费用预算还需显式声明对应的 `--usage-metric total_tokens` 或 `--usage-metric cost_microusd`，可以重复该选项声明两项。只声明宿主确实能提供的能力。
 5. 监督器以同一个私有状态文件启动已经获准的前台命令，按截止、任务状态和有效用量停止。自然结束后用 `execution-report` 回报 `succeeded` 或 `failed`，执行成功仍需交付证据与人工验收。
 6. 停止回执或最终用量未上传成功时，保留原状态并使用 `execution-observe --retry`。宿主稍后取得最终累计用量时，用最终用量文件补交一次，不能改变已经确认退出的停止声明。
-7. 用常规令牌关联当前 SHA 与 PR，按需要调用 `execution-sync`。新提交使旧修订或旧 SHA 证据失效，不能由本地文件自行批准或完成任务。
+7. 用常规令牌关联当前 SHA 与 PR，按需要调用 `execution-sync`。成功运行的 `execution-review` 若返回 `next_step.action=link_target`，将同一响应中的 `report.run_id` 作为 `--reported-run-id` 传给 `execution-target`。Project 保存时会再次核对任务修订、最新报告和下一步建议。过期报告被拒绝后，重新读取摘要并核对当前目标。运行期间的目标更新可以省略此可选字段，仍按任务修订校验。新提交使旧修订或旧 SHA 证据失效，不能由本地文件自行批准或完成任务。
 
 ```bash
 python3 scripts/project_api.py execution-one --task-id 123
@@ -55,6 +55,12 @@ python3 scripts/project_api.py execution-request --task-id 123 --revision 5
 python3 scripts/project_api.py execution-claim \
   --task-id 123 --run-id 456 --supervised --usage-metric total_tokens \
   --source-tool codex --model "<host-model-id>" --session-id "<native-session-id>"
+python3 scripts/project_api.py execution-report \
+  --task-id 123 --run-id 456 --status succeeded --summary "实现与验证已完成"
+python3 scripts/project_api.py execution-review --task-id 123
+python3 scripts/project_api.py execution-target \
+  --task-id 123 --revision 5 --head-sha "<current-commit-sha>" \
+  --pull-number 78 --reported-run-id 456
 ```
 
 上述修订号和运行 ID 仅为示例，实际使用上一步响应。未公开模型或会话 ID 时保持缺失，不猜测。没有预算的旧流程可省略 `--supervised`，仍遵守原 TTL。预算启用后缺少截止、停止回执或对应指标能力的客户端会被服务端拒绝。

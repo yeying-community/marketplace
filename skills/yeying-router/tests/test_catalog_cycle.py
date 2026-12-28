@@ -78,6 +78,20 @@ class ResultValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(CATALOG_CYCLE.CycleError, "inventory"):
             CATALOG_CYCLE.validate_agent_result(value, dry_run=True, inventory={"openai", "deepseek"})
 
+
+class CatalogPromptContractTests(unittest.TestCase):
+    def test_scheduled_prompt_requires_regional_and_time_window_review(self):
+        prompt = CATALOG_CYCLE.cycle_prompt({"search_mcp_server": "public-search"}, dry_run=True)
+        for required in (
+            "regional conditions",
+            "peak and off-peak periods",
+            "provider IANA time zones",
+            "effective dates",
+            "Never infer pricing region from channel adapter settings",
+            "do not change request precharge or user settlement",
+        ):
+            self.assertIn(required, prompt)
+
     def test_gateway_can_report_a_blocker_before_the_first_query(self):
         value = result("blocked")
         value.update(search_queries=[], scanned_providers=[], blockers=["MCP unavailable"])

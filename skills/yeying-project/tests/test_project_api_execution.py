@@ -506,7 +506,7 @@ class ProjectApiExecutionTest(unittest.TestCase):
             self.assertEqual(calls[0][1]["extra_headers"]["X-YY-Run-Secret"], "private-run-key")
             self.assertEqual(calls[1][1]["extra_headers"]["X-YY-Run-Secret"], "private-run-key")
 
-    def test_execution_target_and_sync_use_project_profile(self):
+    def test_execution_target_forwards_optional_report_run_id_and_sync(self):
         calls = []
 
         def request(_config, method, path, params, **kwargs):
@@ -516,6 +516,8 @@ class ProjectApiExecutionTest(unittest.TestCase):
         commands = [
             ["project_api.py", "execution-target", "--task-id", "12", "--revision", "4",
              "--head-sha", "abc123", "--pull-number", "78"],
+            ["project_api.py", "execution-target", "--task-id", "12", "--revision", "4",
+             "--head-sha", "abc123", "--pull-number", "78", "--reported-run-id", "34"],
             ["project_api.py", "execution-sync", "--task-id", "12"],
         ]
         for argv in commands:
@@ -529,8 +531,34 @@ class ProjectApiExecutionTest(unittest.TestCase):
             ("POST", "/api/project/execution/target", {
                 "task_id": 12, "revision": 4, "head_sha": "abc123", "pull_number": 78,
             }, {}),
+            ("POST", "/api/project/execution/target", {
+                "task_id": 12, "revision": 4, "head_sha": "abc123", "pull_number": 78,
+                "reported_run_id": 34,
+            }, {}),
             ("POST", "/api/project/execution/sync", {"task_id": 12}, {}),
         ])
+
+    def test_execution_target_surfaces_stale_report_rejection(self):
+        calls = []
+
+        def request(_config, method, path, params, **_kwargs):
+            calls.append((method, path, params))
+            raise project_api.ProjectApiError("交付信息已变化，请刷新后重新核对执行报告", server_rejected=True)
+
+        with mock.patch.object(sys, "argv", [
+            "project_api.py", "execution-target", "--task-id", "12", "--revision", "4",
+            "--head-sha", "abc123", "--pull-number", "78", "--reported-run-id", "34",
+        ]), mock.patch.object(project_api, "load_config", return_value=self.config), \
+                mock.patch.object(project_api, "request_api", side_effect=request), \
+                mock.patch("builtins.print"):
+            self.assertEqual(project_api.main(), 1)
+
+        self.assertEqual(calls, [(
+            "POST", "/api/project/execution/target", {
+                "task_id": 12, "revision": 4, "head_sha": "abc123", "pull_number": 78,
+                "reported_run_id": 34,
+            },
+        )])
 
     def test_execution_report_rejects_mismatched_state_binding(self):
         with tempfile.TemporaryDirectory() as tmp:

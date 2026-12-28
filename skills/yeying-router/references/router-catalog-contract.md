@@ -39,6 +39,10 @@ Keep provider facts separate from these observations:
 
 The supplier catalog describes official provider model ID, lifecycle, model shape, supported endpoint range, capabilities, official prices, and documented price components. Unknown price is not zero. A floating `latest` alias is not a stable catalog model ID. Use `active` or `deprecated` according to the supplier's official lifecycle evidence. A deprecated model remains represented and is not deleted by a catalog migration.
 
+When a provider publishes regional or time-dependent prices, store the provider's exact region in the component condition as `region=<provider-region>`. Store a documented peak or off-peak label as `time_window=peak` or `time_window=off_peak`. A recurring local schedule uses the provider's IANA time zone, `HH:mm` start and end, and optional `days_of_week` values from `mon` through `sun` in the component `price_window` object. Time windows are left-closed and right-open. An end earlier than a start crosses midnight, with weekdays applied to the local start date. A documented effective date range uses `effective_from` and `effective_until` in `YYYY-MM-DD` form. Omit unknown schedule facts and report them as unresolved in the verification record. Do not substitute the Router host's time zone, a channel adapter region, or a guessed default.
+
+One component condition represents the current verified tariff for that condition. Update it with a new catalog migration when the provider changes the tariff. Keep verification records as the history of evidence. These fields are provider catalog metadata and are currently exposed for maintenance and review. They do not affect Router's request precharge or user settlement until the separate group-sale and procurement-cost boundary is implemented.
+
 ## Write boundary
 
 A provider catalog migration may add or update provider and provider-model official facts. It must not enable or disable channel models or endpoints, change channel mappings or prices, delete channel data, or alter group models and routes. Preserve all manually managed channel and group state.
@@ -50,7 +54,7 @@ If verified provider facts expose a missing Router protocol adapter, endpoint im
 For each catalog change, cover:
 
 1. Normalized model ID, type/tag shape, status, endpoint range, and official source URL.
-2. Input/output default prices, unit and currency, plus every applicable conditional price component.
+2. Input/output default prices, unit and currency, plus every applicable conditional price component. For regional or time-dependent prices, verify the exact region, time-window label, local schedule, time zone, weekdays, and effective dates against the cited official source.
 3. Snapshot loading and merge behavior.
 4. Migration idempotency by applying the new migration at least twice to a temporary test database.
 5. The no-channel/no-group-write boundary.

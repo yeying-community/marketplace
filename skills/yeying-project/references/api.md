@@ -42,6 +42,8 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `execution-target` | `POST /api/project/execution/target` | Project profile and task edit permission |
 | `execution-sync` | `POST /api/project/execution/sync` | Project profile and task edit permission |
 
+For a target linked after a successful Agent report, pass `--reported-run-id` from the same `execution-review` response whose `next_step.action` is `link_target`. The server rejects the write if the task revision, latest report or recommended action has changed. This optional field can be omitted for compatible target updates while a run is in progress.
+
 The server treats the token as its owner's signed authentication method and reuses the same business permissions as the Web API. It additionally verifies token project bindings, current project membership, active user state, and task visibility.
 
 The `agent_execution` scope is restrictive. It allows only task context and execution reads, reading a task dialog when both its task ID and dialog ID match, `claim`, `report`, and bounded `observe`. The server rejects inbox reads, follow-up writes, task edits, run creation, workflow transitions, comments, file cabinet access, and other API paths for such a token. Use the regular Project profile for permitted task writes and evidence association.

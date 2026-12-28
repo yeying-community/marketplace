@@ -178,6 +178,6 @@ Project、GitHub 和 Tester 配置必须保存在仓库外并限制为当前用�
 
 ```bash
 python3 -m unittest discover -s skills/yeying-developer/tests -v
-python3 /Users/liuxin2/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/yeying-developer
+python3 "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" skills/yeying-developer
 npm run check
 ```

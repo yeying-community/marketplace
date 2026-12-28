@@ -394,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     execution_target.add_argument("--revision", type=int, required=True)
     execution_target.add_argument("--head-sha", required=True)
     execution_target.add_argument("--pull-number", type=int, required=True)
+    execution_target.add_argument("--reported-run-id", type=int, help="关联成功报告时传入该报告的运行编号")
 
     execution_sync = subparsers.add_parser("execution-sync", help="请求重新核验任务的 GitHub 证据")
     execution_sync.add_argument("--task-id", type=int, required=True)
@@ -821,10 +822,13 @@ def main() -> int:
                 state["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             write_execution_state(state_path, state)
         elif args.command == "execution-target":
-            data = request_api(config, "POST", "/api/project/execution/target", {
+            params = {
                 "task_id": args.task_id, "revision": args.revision,
                 "head_sha": args.head_sha, "pull_number": args.pull_number,
-            })
+            }
+            if args.reported_run_id is not None:
+                params["reported_run_id"] = args.reported_run_id
+            data = request_api(config, "POST", "/api/project/execution/target", params)
         elif args.command == "execution-sync":
             data = request_api(config, "POST", "/api/project/execution/sync", {"task_id": args.task_id})
         elif args.command == "file-info":
