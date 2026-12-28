@@ -77,6 +77,7 @@ yeying-<scope>
 | Skill | 用途 |
 | --- | --- |
 | `yeying-project` | 通过 Project 标准 API 管理研发任务生命周期、文档收口、摘要归档并同步文件柜文档 |
+| [`yeying-developer`](../skills/yeying-developer/README_CN.md) | 从已批准的 Project 任务推进需求分析、方案、实现、测试、Project 证据和 GitHub PR 交付 |
 | `yeying-warehouse` | 按统一契约推进 Warehouse Tool 化、MCP 接入和 Agent 编排 |
 | `yeying-github` | 为个人 `main` 到社区 `upstream/main` 的 PR 采集发布前审查证据、读取反馈与 CI 状态，并按既有配置发布和管理 PR |
 | [`yeying-router`](../skills/yeying-router/README_CN.md) | 手动或定期核验供应商模型目录，生成增量快照和版本化 migration，测试通过后用 `yeying-github` 提交 PR |

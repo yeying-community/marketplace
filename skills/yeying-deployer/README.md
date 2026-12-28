@@ -18,7 +18,7 @@ This Skill never changes code, production configuration, databases, or services.
 
 Install `$yeying-deployer` separately on each host. Use a dedicated account with Bash, Python 3.9+, timezone data, Unix file locking and a non-interactively authenticated Codex CLI. Install `yeying-project` alongside it only for Project synchronization, or set `project.client` to its installed `scripts/project_api.py`. The inspection job runs independently of the Deployer repository.
 
-**Existing hosts must save the old configuration, module list, database and reports before updating Deployer.** See [migration and rollback](references/server-runbook.md). Existing `yeying-ops` configurations and audit identifiers remain usable.
+Install the Skill independently on each production host. Keep its configuration, module list, state database, reports and scheduler log in host-owned paths outside the Skill checkout. The [server runbook](references/server-runbook.md) covers scheduling and rollback.
 
 Install from the root of a reviewed Marketplace checkout. Claude users can install under `~/.claude/skills/yeying-deployer`. Model execution still requires the Codex CLI. Back up an existing installation before upgrading.
 
@@ -30,21 +30,21 @@ install -d -m 700 "$HOME/.codex/skills"
 test ! -e "$skill" && git archive HEAD skills/yeying-deployer | tar -x -C "$HOME/.codex"
 ```
 
-Create the [configuration](scripts/analyzer.conf.example) and [module list](scripts/modules.conf.example) on a fresh host only.
+Create the [configuration](scripts/config.json.example) and [module list](scripts/modules.txt.example) on a fresh host only.
 
 ```bash
 install -d -m 700 "$cfg"
-test -e "$cfg/config.json" || install -m 600 "$skill/scripts/analyzer.conf.example" "$cfg/config.json"
-test -e "$cfg/modules.conf" || install -m 600 "$skill/scripts/modules.conf.example" "$cfg/modules.conf"
+test -e "$cfg/config.json" || install -m 600 "$skill/scripts/config.json.example" "$cfg/config.json"
+test -e "$cfg/modules.txt" || install -m 600 "$skill/scripts/modules.txt.example" "$cfg/modules.txt"
 ```
 
 ### Configuration
 
-Precedence is `--config` (also the first positional argument to the wrapper), `YEYING_DEPLOYER_CONFIG`, `YEYING_OPS_CONFIG`, `ANALYZER_CONFIG`, `~/.yeying/skills/deployer/config.json`, legacy `~/.yeying/skills/ops/config.json` and an existing `scripts/analyzer.conf`. Relative paths resolve from the JSON directory.
+Select configuration with `--config`, the wrapper's first positional argument, `YEYING_DEPLOYER_CONFIG`, or `~/.yeying/skills/deployer/config.json` in that order. Relative paths resolve from the JSON directory.
 
 List each deployed module on its own line. Ensure the account can read each module's log after rotation. Only listed modules may be selected with `--module`. The template uses `Asia/Shanghai`, `/opt/deploy` and a private `runtime/` directory beside the configuration. On production hosts set `state_db`, `results_dir`, `work_dir` and `lock_file` under `/data/yeying-deployer/`. Have the administrator prepare this directory and `/opt/logs/yeying-deployer/` for the account. Use mode `0700` for private directories and `0600` for configuration and logs. Check `command -v codex` and `codex login status` as that account. The scheduler needs an explicit PATH including Node when required.
 
-Important analyzer fields:
+Important configuration fields:
 
 - `deploy_root`: root containing active modules or versioned `module-v<version>-<commit>` directories.
 - `modules_file`: one module per line, with `#` comments.
@@ -68,7 +68,7 @@ Important `[project]` object fields:
 - `allowed_auditor_ids`: Project user IDs allowed to publish an effective decision.
 - `maximum_severity`: `P3` includes P0 through P3.
 - `categories`: root-cause categories that should enter audit.
-- `config`: path to the existing `yeying-project` configuration. Do not copy AK/SK into the ops configuration.
+- `config`: path to the existing `yeying-project` configuration. Do not copy credentials into the Deployer configuration.
 
 Project credentials remain in `~/.yeying/skills/project/config.toml`, restricted to mode `0600`. The token needs task and discussion read access plus task creation and comment permissions.
 
@@ -76,8 +76,8 @@ Project credentials remain in `~/.yeying/skills/project/config.toml`, restricted
 
 ```bash
 cd "$HOME/.codex/skills/yeying-deployer"
-python3 scripts/ops_workflow.py doctor
-bash scripts/run_analyzer.sh --dry-run
+python3 scripts/deployer_workflow.py doctor
+bash scripts/run_inspection.sh --dry-run
 ```
 
 Check the local prerequisites and the `sources` list against the host inventory. Collection rehearsal can create a lock. It preserves reports and cursors, and skips Codex, Project and notifications. Use `--date YYYY-MM-DD` to reread the active log from the beginning for that date without moving the live cursor. Repeat `--module name` to restrict analysis.
@@ -85,16 +85,16 @@ Check the local prerequisites and the `sources` list against the host inventory.
 The next command runs one real cycle including any enabled integrations. Check timestamps, exit status, log coverage and notification state in the latest receipt, and review `summary.json` and `summary.md` under the dated results directory.
 
 ```bash
-bash scripts/run_analyzer.sh
-python3 scripts/ops_workflow.py status
+bash scripts/run_inspection.sh
+python3 scripts/deployer_workflow.py status
 ```
 
 A direct `run` omits notifications. `analyze` limits the work to log analysis. `sync` processes Project tasks and audit decisions and may write to Project when enabled.
 
 ```bash
-python3 scripts/ops_workflow.py run --config /path/to/config.json
-python3 scripts/ops_workflow.py analyze --module router --dry-run
-python3 scripts/ops_workflow.py sync --date 2026-10-22
+python3 scripts/deployer_workflow.py run --config /path/to/config.json
+python3 scripts/deployer_workflow.py analyze --module router --dry-run
+python3 scripts/deployer_workflow.py sync --date 2026-10-22
 ```
 
 Both Project and notifications default to disabled. To enable scheduled Feishu reports set `notifications.enabled` to true, point `notifications.script` at a trusted Python client and set `notifications.scenario` (default `monitor_service`). Only the scheduled entry sends a bounded, redacted report. Notification errors leave the main exit code unchanged.
@@ -104,23 +104,23 @@ Install just one scheduler after validation. The [user crontab](assets/cron.exam
 ```cron
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
-0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-deployer/scripts/run_analyzer.sh" >> /opt/logs/yeying-deployer/scheduler.log 2>&1
+0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-deployer/scripts/run_inspection.sh" >> /opt/logs/yeying-deployer/scheduler.log 2>&1
 ```
 
 ### Incremental State and Concurrency
 
-The analyzer stores device, inode, offset, and size per module/log path. A new inode or truncation resets reading to the new file. Groups are committed to `daily_observations` before a cursor advances, so model failures, timeouts, and budget skips remain retryable without rereading old log bytes.
+The collector stores device, inode, offset, and size per module/log path. A new inode or truncation resets reading to the new file. Groups are committed to `daily_observations` before a cursor advances, so model failures, timeouts, and budget skips remain retryable without rereading old log bytes.
 
 A finding can be observed again on later dates, and increased occurrences on the same date can trigger a fresh analysis. A prior confirmed result therefore does not suppress future incidents forever.
 
-`ops_workflow.py` holds a nonblocking file lock across analysis and Project reconciliation. SQLite also uses WAL and a busy timeout. Existing Project identifiers remain stable across the Skill rename.
+`deployer_workflow.py` holds a nonblocking file lock across analysis and Project reconciliation. SQLite also uses WAL and a busy timeout.
 
 ### Incident Audit
 
 The finding ID is SHA-256 over `module + NUL + normalized_error`. Audit titles contain its first 12 characters and task content contains the full marker:
 
 ```text
-[yeying-ops:finding:<finding_id>]
+[yeying-deployer:finding:<finding_id>]
 ```
 
 The local `project_links` table stores audit-task IDs, remediation-task IDs, decision digests, and synchronization digests. Project downtime does not discard findings.
@@ -129,7 +129,7 @@ Findings separate evidence from inference and include a plausible alternative ex
 
 ### Audit Decisions
 
-An auditor must post a `yeying.ops.audit-decision.v1` JSON object. `approved_by.user_id` must match the comment sender and belong to `allowed_auditor_ids`.
+An auditor must post a `yeying.deployer.audit-decision.v1` JSON object. `approved_by.user_id` must match the comment sender and belong to `allowed_auditor_ids`.
 
 Supported decisions are:
 
@@ -163,6 +163,6 @@ A later Agent handles the remediation task with `yeying-project`, obtains soluti
 ```bash
 python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 python3 -m py_compile scripts/*.py
-bash -n scripts/run_analyzer.sh
+bash -n scripts/run_inspection.sh
 python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py /path/to/yeying-deployer
 ```

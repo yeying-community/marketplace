@@ -1,0 +1,4 @@
+interface:
+  display_name: "YeYing Developer"
+  short_description: "Drive approved tasks through code, tests and PRs"
+  default_prompt: "Use $yeying-developer to execute an approved Project task with lifecycle evidence, tests and a reviewed pull request."

@@ -9,22 +9,21 @@ import subprocess
 import sys
 from typing import Any
 
-import analyze_errors
+import log_inspector
 
 
 def settings(config: dict[str, Any]) -> tuple[Path, str] | None:
     values = config.get("notifications", {})
     if not isinstance(values, dict):
         raise ValueError("notifications must be an object")
-    override = os.environ.get("YEYING_DEPLOYER_NOTIFY_SCRIPT") or os.environ.get("YEYING_OPS_NOTIFY_SCRIPT")
+    override = os.environ.get("YEYING_DEPLOYER_NOTIFY_SCRIPT")
     enabled = values.get("enabled", bool(override))
     if not isinstance(enabled, bool):
         raise ValueError("notifications.enabled must be a boolean")
     if not enabled:
         return None
     script = override or values.get("script")
-    scenario = (os.environ.get("YEYING_DEPLOYER_NOTIFY_SCENARIO") or os.environ.get("YEYING_OPS_NOTIFY_SCENARIO")
-                or values.get("scenario", "monitor_service"))
+    scenario = os.environ.get("YEYING_DEPLOYER_NOTIFY_SCENARIO") or values.get("scenario", "monitor_service")
     if not isinstance(script, str) or not script.strip():
         raise ValueError("notifications.script must point to the approved notification client")
     if not isinstance(scenario, str) or not scenario.strip() or scenario.startswith("-"):
@@ -58,7 +57,7 @@ def message(rows: list[dict[str, Any]], output: dict[str, Any]) -> str:
     if output.get("project", {}).get("pending_retry"):
         lines.append("Project 同步待重试")
     for row in sorted(successes, key=lambda item: -item["occurrences"])[:5]:
-        summary = " ".join(analyze_errors.sanitize_for_model(row["summary"]).split())[:160]
+        summary = " ".join(log_inspector.sanitize_for_model(row["summary"]).split())[:160]
         lines.append(f"- [{row['module'][:64]}][{row['category']}][{row['occurrences']}次] {summary}")
     lines.append(f"流程退出码：{output['exit_code']}")
     return "\n".join(lines)

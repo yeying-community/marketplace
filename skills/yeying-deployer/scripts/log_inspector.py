@@ -83,22 +83,12 @@ class ErrorGroup:
 
 
 def default_config_path() -> Path:
-    explicit = os.environ.get("YEYING_DEPLOYER_CONFIG") or os.environ.get("YEYING_OPS_CONFIG") or os.environ.get("ANALYZER_CONFIG")
-    if explicit:
-        return Path(explicit).expanduser()
-    current = Path("~/.yeying/skills/deployer/config.json").expanduser()
-    for path in (current, Path("~/.yeying/skills/ops/config.json").expanduser(), SCRIPT_DIR / "analyzer.conf"):
-        if path.exists():
-            return path
-    return current
+    explicit = os.environ.get("YEYING_DEPLOYER_CONFIG")
+    return Path(explicit).expanduser() if explicit else Path("~/.yeying/skills/deployer/config.json").expanduser()
 
 
 def default_runtime(config: dict[str, Any]) -> Path:
-    # Configurations without explicit storage paths must keep their previous database.
-    legacy = Path("~/.yeying/skills/ops").expanduser()
-    if config.get("__config_dir") == str(legacy.resolve()):
-        return legacy / "runtime"
-    return Path("~/.yeying/skills/deployer/runtime").expanduser()
+    return Path(config["__config_dir"]) / "runtime"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -174,7 +164,7 @@ def discover_deploy_dir(deploy_root: Path, module: str) -> Path | None:
 
 
 def iter_modules(config: dict[str, Any], requested: list[str] | None) -> list[str]:
-    modules_file = config_path(config, "modules_file", SCRIPT_DIR / "modules.conf")
+    modules_file = config_path(config, "modules_file", SCRIPT_DIR / "modules.txt")
     if not modules_file.exists():
         raise RuntimeError(f"modules file does not exist: {modules_file}")
     modules = []
@@ -791,7 +781,7 @@ def analyze(config: dict[str, Any], args: argparse.Namespace, *, target_date: dt
                 try:
                     value, stderr, elapsed, model = run_codex(config, prompt, work_dir, result_file, schema_file)
                     result = validate_result(value, group)
-                    result["execution"] = {"elapsed_seconds": round(elapsed, 3), "stderr": sanitize_for_model(stderr)[:2000], "model": model, "analyzer_schema": "yeying.ops.finding.v2"}
+                    result["execution"] = {"elapsed_seconds": round(elapsed, 3), "stderr": sanitize_for_model(stderr)[:2000], "model": model, "inspector_schema": "yeying.deployer.finding.v2"}
                     result_path = write_result(results_dir, target_date, group, result)
                     category = str(result["root_cause"]["category"])
                     upsert_group(connection, group, "success", result_path=str(result_path), target_date=target_date, category=category)

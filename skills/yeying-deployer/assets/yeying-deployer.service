@@ -7,6 +7,6 @@ Type=oneshot
 User=yeying-deployer
 UMask=0077
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/bin/bash ${HOME}/.codex/skills/yeying-deployer/scripts/run_analyzer.sh
+ExecStart=/bin/bash ${HOME}/.codex/skills/yeying-deployer/scripts/run_inspection.sh
 StandardOutput=append:/opt/logs/yeying-deployer/scheduler.log
 StandardError=inherit

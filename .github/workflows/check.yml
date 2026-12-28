@@ -20,3 +20,5 @@ jobs:
       - run: npm run check
       - name: Test yeying-github scripts
         run: python3 -m unittest discover -s skills/yeying-github/tests -v
+      - name: Test yeying-developer quality gates
+        run: python3 -m unittest discover -s skills/yeying-developer/tests -v

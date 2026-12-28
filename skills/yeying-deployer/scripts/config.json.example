@@ -1,7 +1,7 @@
 {
   "timezone": "Asia/Shanghai",
   "deploy_root": "/opt/deploy",
-  "modules_file": "modules.conf",
+  "modules_file": "modules.txt",
   "error_log_name": "logs/error.log",
   "state_db": "runtime/state.db",
   "results_dir": "runtime/results",

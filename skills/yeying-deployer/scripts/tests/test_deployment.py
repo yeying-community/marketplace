@@ -11,9 +11,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from test_analyze_errors import valid_result
-import analyze_errors
-import ops_notify
+from test_log_inspector import valid_result
+import log_inspector
+import notify
 import project_workflow
 
 
@@ -25,8 +25,8 @@ class DeploymentTests(unittest.TestCase):
         self.skill = self.home / ".codex/skills/yeying-deployer"
         shutil.copytree(Path(__file__).resolve().parents[2], self.skill, ignore=shutil.ignore_patterns("__pycache__"))
         self.scripts = self.skill / "scripts"
-        self.wrapper = self.scripts / "run_analyzer.sh"
-        self.cli = self.scripts / "ops_workflow.py"
+        self.wrapper = self.scripts / "run_inspection.sh"
+        self.cli = self.scripts / "deployer_workflow.py"
         self.folder = self.home / ".yeying/skills/deployer"
         self.folder.mkdir(parents=True, mode=0o700)
         self.runtime = self.folder / "runtime"
@@ -55,11 +55,11 @@ if os.environ.get("MODEL_FAIL"):
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(os.environ["ANSWER"])
 """)
         self.codex.chmod(0o700)
-        self.config = json.loads((self.scripts / "analyzer.conf.example").read_text())
+        self.config = json.loads((self.scripts / "config.json.example").read_text())
         self.config.update(deploy_root="deploy", codex_command=str(self.codex), timezone="UTC",
                            notifications={"enabled": True, "script": "notify.py", "scenario": "monitor_service"})
         self.save()
-        (self.folder / "modules.conf").write_text("router\n# comment\nchat\nrouter\n")
+        (self.folder / "modules.txt").write_text("router\n# comment\nchat\nrouter\n")
         self.date = "2026-10-22"
         self.summary = self.runtime / "results" / self.date / "summary.json"
         for module in ("router", "chat"):
@@ -134,41 +134,21 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(os.environ[
         with sqlite3.connect(self.runtime / "state.db") as db:
             self.assertEqual(db.execute("SELECT occurrences FROM daily_observations WHERE module='chat'").fetchone()[0], 2)
 
-    def test_legacy_env_and_explicit_configuration(self):
-        self.config.pop("notifications")
-        self.save()
-        alternative = self.path.rename(self.folder / "custom path.json")
-        self.env.update(ANALYZER_CONFIG=str(alternative), YEYING_OPS_NOTIFY_SCRIPT=str(self.notifier),
-                        YEYING_OPS_NOTIFY_SCENARIO="ops")
+    def test_current_config_override_and_module_scope(self):
+        alternate = self.path.rename(self.folder / "custom path.json")
+        self.env["YEYING_DEPLOYER_CONFIG"] = str(alternate)
         self.invoke(self.wrapper, "--date", self.date)
-        self.assertEqual(json.loads(self.sent.read_text())[0], "ops")
-        self.env["YEYING_OPS_CONFIG"] = "missing"
-        self.invoke(self.wrapper, "--config", alternative, "--dry-run")
-        self.invoke(self.wrapper, alternative, "--dry-run")
-        self.invoke(self.wrapper, "--dry-run", expected=2)
+        self.invoke(self.wrapper, alternate, "--dry-run")
+        self.invoke(self.wrapper, "--module", "../unlisted", expected=2)
 
-    def test_rename_preserves_previous_database_and_project_protocol(self):
-        for key in ("state_db", "work_dir", "results_dir", "lock_file"):
-            self.config.pop(key)
-        self.save()
-        old = self.folder.rename(self.folder.with_name("ops"))
-        self.invoke(self.wrapper, "--date", self.date)
-        self.assertTrue((old / "runtime/state.db").is_file())
-        self.assertFalse(self.folder.exists())
-        again = json.loads(self.invoke(self.wrapper, "--date", self.date).stdout)
-        self.assertEqual(again["analysis"]["status_counts"], {"already_analyzed": 2})
-        self.assertEqual(project_workflow.finding_marker("abc"), "[yeying-ops:finding:abc]")
-        self.assertEqual(project_workflow.DECISION_SCHEMA, "yeying.ops.audit-decision.v1")
-        self.folder.mkdir()
-        self.path.write_text("{}")
-        self.invoke(self.wrapper, "--dry-run", expected=2)
-        self.env.update(YEYING_DEPLOYER_CONFIG=str(old / "config.json"), YEYING_OPS_CONFIG="wrong")
-        self.invoke(self.wrapper, "--dry-run")
+    def test_current_project_protocol_uses_deployer_identity(self):
+        self.assertEqual(project_workflow.finding_marker("abc"), "[yeying-deployer:finding:abc]")
+        self.assertEqual(project_workflow.DECISION_SCHEMA, "yeying.deployer.audit-decision.v1")
 
-    def test_disabled_notification_overrides_legacy_environment(self):
+    def test_notification_setting_disables_implicit_external_delivery(self):
         self.config["notifications"]["enabled"] = False
         self.save()
-        self.env.update(YEYING_OPS_NOTIFY_SCRIPT=str(self.notifier))
+        self.env.update(YEYING_DEPLOYER_NOTIFY_SCRIPT=str(self.notifier))
         self.invoke(self.wrapper, "--date", self.date)
         self.assertFalse(self.sent.exists())
 
@@ -226,12 +206,12 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(os.environ[
         self.assertNotIn("private-model-diagnostic", self.summary.read_text() + self.sent.read_text())
 
     def test_notifier_times_out_without_changing_exit_code(self):
-        import ops_workflow
+        import deployer_workflow
         self.addCleanup(os.umask, os.umask(0o077))
         with mock.patch.dict(os.environ, self.env, clear=True), \
-                mock.patch.object(ops_notify, "send", side_effect=subprocess.TimeoutExpired("notify", 20)), \
+                mock.patch.object(notify, "send", side_effect=subprocess.TimeoutExpired("notify", 20)), \
                 mock.patch("builtins.print"):
-            self.assertEqual(ops_workflow.main(["scheduled", "--date", "2026-10-20", "--config", str(self.path)]), 0)
+            self.assertEqual(deployer_workflow.main(["scheduled", "--date", "2026-10-20", "--config", str(self.path)]), 0)
         self.assertEqual(self.cli_result("status")["notification"], "failed")
 
     def test_no_errors_still_reports_each_readable_module(self):
@@ -240,36 +220,6 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(os.environ[
         self.assertIn("| chat | ready | 0 |", report)
         self.assertIn("| router | ready | 0 |", report)
         self.assertIn("2/2", report)
-
-    def test_migration_preserves_wal_cursors_and_links_and_rebases_finding_paths(self):
-        self.invoke(self.wrapper, "--date", self.date)
-        source = self.runtime / "state.db"
-        dest = self.home / "new private installation"
-        command = [sys.executable, "-B", self.scripts / "migrate_ops.py", self.path, dest]
-        original = self.summary.read_bytes()
-        self.invoke(*command)
-        self.assertFalse(dest.exists())
-        db = analyze_errors.open_database(source)
-        self.addCleanup(db.close)
-        db.execute("INSERT INTO log_cursors VALUES ('chat','test',1,2,17,17,'now')")
-        project_workflow.save_link(db, "a"*64, "router", 32, [42], "monitor", None, "", "digest")
-        db.commit()
-        self.invoke(*command, "--apply")
-        self.assertEqual(original, self.summary.read_bytes())
-        self.invoke(*command, "--apply", expected=2)
-        self.assertEqual((dest / "config.json").stat().st_mode & 0o777, 0o600)
-        config = analyze_errors.load_config(dest / "config.json")
-        with sqlite3.connect(dest / "runtime/state.db") as backup:
-            self.assertEqual(backup.execute("SELECT offset FROM log_cursors").fetchone()[0], 17)
-            self.assertEqual(backup.execute("SELECT audit_task_id FROM project_links").fetchone()[0], 32)
-            self.assertEqual(backup.execute("SELECT count(*) FROM daily_observations").fetchone()[0], 2)
-            for path, in backup.execute("SELECT result_path FROM error_groups"):
-                self.assertTrue(Path(path).is_relative_to(dest) and Path(path).is_file())
-        for row in project_workflow.load_summary(config, dt.date.fromisoformat(self.date)):
-            self.assertTrue(Path(row["result_path"]).is_relative_to(dest))
-            self.assertIn("incident", project_workflow.load_result(row)["summary"])
-        self.invoke(self.wrapper, dest / "config.json", "--dry-run", "--date", self.date)
-
 
 if __name__ == "__main__":
     unittest.main()

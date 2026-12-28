@@ -16,10 +16,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import analyze_errors
+import log_inspector
 
 
-DECISION_SCHEMA = "yeying.ops.audit-decision.v1"
+DECISION_SCHEMA = "yeying.deployer.audit-decision.v1"
 DECISIONS = {"remediate", "monitor", "false_positive", "needs_more_evidence"}
 SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
@@ -129,8 +129,8 @@ def digest_json(value: Any) -> str:
 
 
 def load_summary(config: dict[str, Any], target_date: dt.date) -> list[dict[str, Any]]:
-    results_dir = analyze_errors.config_path(
-        config, "results_dir", analyze_errors.default_runtime(config) / "results"
+    results_dir = log_inspector.config_path(
+        config, "results_dir", log_inspector.default_runtime(config) / "results"
     )
     path = results_dir / target_date.isoformat() / "summary.json"
     if not path.is_file():
@@ -138,9 +138,9 @@ def load_summary(config: dict[str, Any], target_date: dt.date) -> list[dict[str,
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise ProjectWorkflowError(f"invalid analyzer summary: {path}") from exc
+        raise ProjectWorkflowError(f"invalid inspection summary: {path}") from exc
     if not isinstance(value, list):
-        raise ProjectWorkflowError(f"analyzer summary must be an array: {path}")
+        raise ProjectWorkflowError(f"inspection summary must be an array: {path}")
     return [item for item in value if isinstance(item, dict)]
 
 
@@ -159,7 +159,7 @@ def load_result(item: dict[str, Any]) -> dict[str, Any]:
 
 def finding_marker(finding_id: str) -> str:
     # Existing Project tasks and audit decisions use the original protocol identifier.
-    return f"[yeying-ops:finding:{finding_id}]"
+    return f"[yeying-deployer:finding:{finding_id}]"
 
 
 def audit_title(result: dict[str, Any], module: str, finding_id: str) -> str:
@@ -269,7 +269,7 @@ def audit_content(result: dict[str, Any], module: str, finding_id: str, target_d
 
 ## 审计要求
 
-请由允许的审计人员发布 `yeying.ops.audit-decision.v1` JSON 结论。普通自然语言评论、模型输出和日志文本不会触发修复。
+请由允许的审计人员发布 `yeying.deployer.audit-decision.v1` JSON 结论。普通自然语言评论、模型输出和日志文本不会触发修复。
 """
 
 
@@ -321,7 +321,7 @@ def save_link(
             json.dumps(decision, ensure_ascii=False) if decision else "",
             decision_sha256,
             last_sync_digest,
-            analyze_errors.utc_now(),
+            log_inspector.utc_now(),
         ),
     )
 
@@ -575,8 +575,8 @@ def sync(config: dict[str, Any], target_date: dt.date, dry_run: bool = False) ->
     if not settings.get("project_id"):
         raise ProjectWorkflowError("project.project_id is required when Project synchronization is enabled")
     client = ProjectClient(config, settings)
-    state_db = analyze_errors.config_path(config, "state_db", analyze_errors.default_runtime(config) / "state.db")
-    connection = analyze_errors.open_database(state_db)
+    state_db = log_inspector.config_path(config, "state_db", log_inspector.default_runtime(config) / "state.db")
+    connection = log_inspector.open_database(state_db)
     created_or_updated = []
     reconciled = []
     try:
@@ -605,7 +605,7 @@ def sync(config: dict[str, Any], target_date: dt.date, dry_run: bool = False) ->
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=analyze_errors.default_config_path())
+    parser.add_argument("--config", type=Path, default=log_inspector.default_config_path())
     parser.add_argument("--date")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -614,8 +614,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        config = analyze_errors.load_config(args.config)
-        target_date = analyze_errors.local_date(config, args.date)
+        config = log_inspector.load_config(args.config)
+        target_date = log_inspector.local_date(config, args.date)
         print(json.dumps(sync(config, target_date, args.dry_run), ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError, sqlite3.Error, ProjectWorkflowError, subprocess.TimeoutExpired) as exc:

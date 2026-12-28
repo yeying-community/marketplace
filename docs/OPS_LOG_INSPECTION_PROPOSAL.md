@@ -77,7 +77,7 @@ Project 同步沿用现有结构化人工审计决策。复发时更新同一问
 
 ### 5. 定时调度和机器目录
 
-Skill 自带 [systemd service](../skills/yeying-deployer/assets/yeying-deployer.service)、[持久化 timer](../skills/yeying-deployer/assets/yeying-deployer.timer) 和[用户 cron 示例](../skills/yeying-deployer/assets/cron.example)。每台机器只选一种调度方式，直接调用安装版 `scripts/run_analyzer.sh`，与手动执行共用非阻塞锁。安装时不自动启用任务。示例时间为每日 23 点，主机时区、实际执行时间和日志轮转窗口需要逐台确认。按部署规范，日任务建议至少错开两小时。
+Skill 自带 [systemd service](../skills/yeying-deployer/assets/yeying-deployer.service)、[持久化 timer](../skills/yeying-deployer/assets/yeying-deployer.timer) 和[用户 cron 示例](../skills/yeying-deployer/assets/cron.example)。每台机器只选一种调度方式，直接调用安装版 `scripts/run_inspection.sh`，与手动执行共用非阻塞锁。安装时不自动启用任务。示例时间为每日 23 点，主机时区、实际执行时间和日志轮转窗口需要逐台确认。按部署规范，日任务建议至少错开两小时。
 
 新装使用运行账号私有配置 `~/.yeying/skills/deployer/config.json`，也可显式指定配置。生产状态、报告、工作目录和锁使用独占的 `/data/yeying-deployer/` 子目录，操作日志写入 `/opt/logs/yeying-deployer/`，配置约 1 MB 的轮转阈值。运行身份只需读取登记日志和认证配置、写入自己的运行目录及操作日志。非交互环境需显式配置 PATH 和凭证来源。更新旧主机前先停止原任务、备份和迁移本机状态，保留日志游标、结果路径和 Project 关联。
 

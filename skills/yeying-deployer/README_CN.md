@@ -18,7 +18,7 @@
 
 在每台主机的专用运行账号下安装 `$yeying-deployer`。需要 Bash、Python 3.9+、时区数据、Unix 文件锁和能非交互认证的 Codex CLI。仅启用 Project 同步时才需另外安装 `yeying-project` 并配置凭证。巡检无需检出 Deployer 仓库。
 
-**旧主机先读[迁移与回退手册](references/server-runbook.md)。** 更新旧 Deployer 检出目录前，先停用旧任务并备份配置、模块清单、状态和报告。原 `yeying-ops` 用户可以继续使用旧配置和已有 SQLite 数据库。
+每台生产主机独立安装和配置本 Skill。配置、项目清单、状态库、报告和调度日志保存在主机自己的目录中，避免写入 Skill 检出目录。定时任务配置与回退流程见[服务器手册](references/server-runbook.md)。
 
 在已评审的 Marketplace 仓库根目录执行。示例安装到 Codex，Claude 可使用 `~/.claude/skills/yeying-deployer`。批量分析仍调用 Codex CLI。已有安装时核对并备份原版本后再更换。
 
@@ -34,16 +34,16 @@ test ! -e "$skill" && git archive HEAD skills/yeying-deployer | tar -x -C "$HOME
 
 ```bash
 install -d -m 700 "$cfg"
-test -e "$cfg/config.json" || install -m 600 "$skill/scripts/analyzer.conf.example" "$cfg/config.json"
-test -e "$cfg/modules.conf" || install -m 600 "$skill/scripts/modules.conf.example" "$cfg/modules.conf"
+test -e "$cfg/config.json" || install -m 600 "$skill/scripts/config.json.example" "$cfg/config.json"
+test -e "$cfg/modules.txt" || install -m 600 "$skill/scripts/modules.txt.example" "$cfg/modules.txt"
 ```
 
 ### 配置
 
-编辑 `$cfg/config.json` 和 `$cfg/modules.conf`。从高到低依次采用 `--config`（包装脚本也支持首个位置参数）、`YEYING_DEPLOYER_CONFIG`、旧 `YEYING_OPS_CONFIG`、`ANALYZER_CONFIG`、`~/.yeying/skills/deployer/config.json`、旧 `~/.yeying/skills/ops/config.json` 和已有的 `scripts/analyzer.conf`。相对路径以 JSON 所在目录为准。不要在 Skill 目录中新增生产配置或运行数据。
+编辑 `$cfg/config.json` 和 `$cfg/modules.txt`。配置依次从命令行 `--config`（包装脚本也支持首个位置参数）、`YEYING_DEPLOYER_CONFIG` 和 `~/.yeying/skills/deployer/config.json` 读取。相对路径以 JSON 所在目录为准。不要在 Skill 目录中新增生产配置或运行数据。
 
-- [配置模板](scripts/analyzer.conf.example) 默认 `Asia/Shanghai`，部署根目录为 `/opt/deploy`，状态和报告使用配置目录下的 `runtime/`。生产机器按下方示例将运行文件放到独立数据目录。请管理员预先创建 `/data/yeying-deployer` 和 `/opt/logs/yeying-deployer`，由运行账号独占，目录权限 `0700`，配置和日志权限 `0600`。
-- [模块清单](scripts/modules.conf.example) 每行填写本机一个实际部署的模块名，例如 `router`、`chat`。检查每个模块下的 `logs/error.log`，包括轮转后文件的读权限。`--module` 只能选择清单内的模块。当前每个模块使用同一相对日志路径。
+- [配置模板](scripts/config.json.example) 默认 `Asia/Shanghai`，部署根目录为 `/opt/deploy`，状态和报告使用配置目录下的 `runtime/`。生产机器按下方示例将运行文件放到独立数据目录。请管理员预先创建 `/data/yeying-deployer` 和 `/opt/logs/yeying-deployer`，由运行账号独占，目录权限 `0700`，配置和日志权限 `0600`。
+- [模块清单](scripts/modules.txt.example) 每行填写本机一个实际部署的模块名，例如 `router`、`chat`。检查每个模块下的 `logs/error.log`，包括轮转后文件的读权限。`--module` 只能选择清单内的模块。当前每个模块使用同一相对日志路径。
 - 用 `command -v codex` 核实可执行文件，用 `codex login status` 核实运行账号的认证。调度器需包含实际 Node、Codex 和 Python 目录，不加载交互 shell。新配置默认关闭 Project 和飞书，启用前核对审计人和通知目标。
 
 以下是生产路径示例，请合并到现有配置中。
@@ -51,7 +51,7 @@ test -e "$cfg/modules.conf" || install -m 600 "$skill/scripts/modules.conf.examp
 ```json
 {
   "deploy_root": "/opt/deploy",
-  "modules_file": "modules.conf",
+  "modules_file": "modules.txt",
   "state_db": "/data/yeying-deployer/state.db",
   "results_dir": "/data/yeying-deployer/results",
   "work_dir": "/data/yeying-deployer/work",
@@ -107,8 +107,8 @@ secret_key = "your-secret-key"
 
 ```bash
 cd "$HOME/.codex/skills/yeying-deployer"
-python3 scripts/ops_workflow.py doctor
-bash scripts/run_analyzer.sh --dry-run
+python3 scripts/deployer_workflow.py doctor
+bash scripts/run_inspection.sh --dry-run
 ```
 
 核对 `doctor` 的 `sources` 和本机实际项目清单。预检只检查本地依赖。演练读取日志，可能创建锁，既不推进游标也不覆盖报告，跳过 Codex、Project 和飞书。可用 `--date YYYY-MM-DD` 指定历史日期，或重复使用 `--module name`。历史分析从头读取当前日志，不推进当前增量游标。
@@ -116,16 +116,16 @@ bash scripts/run_analyzer.sh --dry-run
 确认范围后执行一次正式巡检。每次运行结束即退出。正式运行会执行已启用的外部同步及通知。
 
 ```bash
-bash scripts/run_analyzer.sh
-python3 scripts/ops_workflow.py status
+bash scripts/run_inspection.sh
+python3 scripts/deployer_workflow.py status
 ```
 
 `status` 读取最近一次完整流程的私有回执。对照时间、退出码、各模块状态和 `results_dir/YYYY-MM-DD/summary.json`、`summary.md`。`run` 可手动运行完整流程并省略通知，`analyze` 仅分析，`sync` 只处理 Project 审计与已有决定。最后一条命令在开启 Project 时会写入任务。
 
 ```bash
-python3 scripts/ops_workflow.py run --config /path/to/config.json
-python3 scripts/ops_workflow.py analyze --module router --dry-run
-python3 scripts/ops_workflow.py sync --date 2026-10-22
+python3 scripts/deployer_workflow.py run --config /path/to/config.json
+python3 scripts/deployer_workflow.py analyze --module router --dry-run
+python3 scripts/deployer_workflow.py sync --date 2026-10-22
 ```
 
 仅在正式巡检成功后配置一种外部调度。以下是运行账号的[用户 crontab](assets/cron.example)，用 `crontab -e` 添加，示例按主机时区每日 23 点触发，不含用户名列。调整 PATH 和时间，为操作日志配置轮转。按目标日期过滤时，23 点之后的日志需在轮转前按日期补查。也可按[服务器手册](references/server-runbook.md)配置 systemd 持久化 timer、飞书日报和故障回退。安装 Skill 本身不会启用任务。
@@ -133,18 +133,18 @@ python3 scripts/ops_workflow.py sync --date 2026-10-22
 ```cron
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
-0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-deployer/scripts/run_analyzer.sh" >> /opt/logs/yeying-deployer/scheduler.log 2>&1
+0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-deployer/scripts/run_inspection.sh" >> /opt/logs/yeying-deployer/scheduler.log 2>&1
 ```
 
-`notifications.enabled=true` 时指定可信的 `notifications.script`，默认场景 `notifications.scenario` 为 `monitor_service`。只有 `run_analyzer.sh` 对应的 `scheduled` 入口发送本次脱敏汇总。通知失败不改变主流程退出码。操作日志和回执中会记录通知状态。
+`notifications.enabled=true` 时指定可信的 `notifications.script`，默认场景 `notifications.scenario` 为 `monitor_service`。只有 `run_inspection.sh` 对应的 `scheduled` 入口发送本次脱敏汇总。通知失败不改变主流程退出码。操作日志和回执中会记录通知状态。
 
 ### 增量和并发
 
-分析器按模块和日志路径保存 device、inode、offset 和 size。日志 inode 改变或文件截断时从新文件开头读取。游标前进前，错误组会写入 `daily_observations`；即使模型失败、超时或达到预算，后续运行仍可以从 SQLite 重试，不依赖再次读取旧日志内容。
+采集器按模块和日志路径保存 device、inode、offset 和 size。日志 inode 改变或文件截断时从新文件开头读取。游标前进前，错误组会写入 `daily_observations`；即使模型失败、超时或达到预算，后续运行仍可以从 SQLite 重试，不依赖再次读取旧日志内容。
 
 同一个 finding 可以每天重新观察。同一天发生次数增加时也可重新分析，因此已确认问题不会被永久忽略。
 
-`ops_workflow.py` 使用非阻塞文件锁保护完整的“分析 + Project 对账”流程，SQLite 同时启用 WAL 和 busy timeout。无需另装调度锁。
+`deployer_workflow.py` 使用非阻塞文件锁保护完整的“分析 + Project 对账”流程，SQLite 同时启用 WAL 和 busy timeout。无需另装调度锁。
 
 ### 问题审计
 
@@ -154,10 +154,10 @@ PATH=/usr/local/bin:/usr/bin:/bin
 SHA-256(module + NUL + normalized_error)
 ```
 
-为复用已有任务，改名后保留原协议和标记。审计任务标题包含 fingerprint 前 12 位，任务正文包含完整标记：
+为复用已有任务，审计任务标题包含 fingerprint 前 12 位，任务正文包含完整标记：
 
 ```text
-[yeying-ops:finding:<finding_id>]
+[yeying-deployer:finding:<finding_id>]
 ```
 
 本地 `project_links` 表保存审计任务 ID、修复任务 ID、决定摘要和最后同步摘要。Project 暂时不可用时不会丢失 finding。
@@ -172,7 +172,7 @@ SHA-256(module + NUL + normalized_error)
 
 ```json
 {
-  "schema": "yeying.ops.audit-decision.v1",
+  "schema": "yeying.deployer.audit-decision.v1",
   "finding_id": "完整的64位finding id",
   "decision": "remediate",
   "approved_by": {
@@ -227,7 +227,7 @@ SHA-256(module + NUL + normalized_error)
 ```bash
 python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 python3 -m py_compile scripts/*.py
-bash -n scripts/run_analyzer.sh
+bash -n scripts/run_inspection.sh
 ```
 
 Skill 元数据验证：

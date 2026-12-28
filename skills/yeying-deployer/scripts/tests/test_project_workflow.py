@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-import analyze_errors
+import log_inspector
 import project_workflow
 
 
@@ -95,7 +95,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_ensure_audit_task_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
-            connection = analyze_errors.open_database(Path(directory) / "state.db")
+            connection = log_inspector.open_database(Path(directory) / "state.db")
             client = FakeProjectClient()
             settings = {"project_id": 8, "audit_column": 13, "audit_owner_id": 1}
             result = finding_result()
@@ -108,7 +108,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_recurring_finding_reopens_completed_audit_task(self):
         with tempfile.TemporaryDirectory() as directory:
-            connection = analyze_errors.open_database(Path(directory) / "state.db")
+            connection = log_inspector.open_database(Path(directory) / "state.db")
             client = FakeProjectClient()
             client.task_value = {"task": {"complete_at": "2026-10-21"}}
             settings = {"project_id": 8, "audit_column": 13, "audit_owner_id": 1}
@@ -123,7 +123,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_reconcile_remediate_creates_task_once(self):
         with tempfile.TemporaryDirectory() as directory:
-            connection = analyze_errors.open_database(Path(directory) / "state.db")
+            connection = log_inspector.open_database(Path(directory) / "state.db")
             finding_id = "a" * 64
             project_workflow.save_link(connection, finding_id, "router", 44, [], "awaiting_audit", None, "", "digest")
             connection.commit()
@@ -147,7 +147,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_reconcile_remediate_reuses_remote_task_after_interrupted_save(self):
         with tempfile.TemporaryDirectory() as directory:
-            connection = analyze_errors.open_database(Path(directory) / "state.db")
+            connection = log_inspector.open_database(Path(directory) / "state.db")
             finding_id = "a" * 64
             project_workflow.save_link(connection, finding_id, "router", 44, [], "awaiting_audit", None, "", "digest")
             connection.commit()

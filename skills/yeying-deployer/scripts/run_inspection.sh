@@ -7,4 +7,4 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $# -gt 0 && $1 != -* ]]; then
   set -- --config "$1" "${@:2}"
 fi
-exec python3 -B "${script_dir}/ops_workflow.py" scheduled "$@"
+exec python3 -B "${script_dir}/deployer_workflow.py" scheduled "$@"

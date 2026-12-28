@@ -1,7 +1,6 @@
 __pycache__/
 *.py[cod]
-analyzer.conf
-modules.conf
+modules.txt
 state.db
 state.db-*
 runtime/
