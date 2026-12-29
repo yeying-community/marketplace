@@ -23,6 +23,19 @@ python3 scripts/project_api.py execution-review --task-id 123 --profile project
 
 `execution-review` 只发一次 GET。默认 `[agent]`，也可明确选择 `[project]`，鉴权失败不会换用更高权限重试。核对 `review.revision`、`head_sha`、`risk`、`acceptance`、`gates`、`missing`、`evidence` 和 `next_step`。遇到 `needs_reassignment` 时将改派建议交给负责人，失去权限的原确认人或跟进人无法继续处理。Agent 的 `report` 只反映本修订执行情况。预算的 `request_blockers` 约束新运行，最终验收以服务端的关卡和证据校验为准。所有 AK/SK 都不能代表人工审批。
 
+## 核对交付和重查 GitHub
+
+关联 PR 后重新读摘要，核对仓库、PR、完整头提交和新修订。检查 `review.github_sync` 的 `state`、`hold`、`attempts`、`max_attempts`、`failure_code`、`last_attempt_at` 和 `next_at`。处于 `checking` 或 `unverified` 时不能沿用旧结论。只有需要重查且常规账号的 `review.permissions.sync_github` 为真时才请求排队。示例假设新修订为 6。
+
+```bash
+python3 scripts/project_api.py execution-review --task-id 123 --profile project
+python3 scripts/project_api.py execution-sync --task-id 123 --revision 6
+```
+
+不传修订号的旧调用仍可用，缺少目标变更保护。结果不确定或版本过期时先回读并核对当前目标，禁止自动重放。重查不触发 Tester、合并或审批。
+
+在测试开始前，用仅本人可读的文件保存完整审核响应。将 `review.tester_required` 的套件、版本和必测编号交给受信任的 Tester 环境核对。回传后再读 `review.missing` 和 `review.evidence.<kind>.facts`。CI 和 Tester 缺项名最多展示三个，完整要求以约定为准。未知统计保留为空，部署观察另查对应关卡版本。详见[任务审核与跟进](https://github.com/yeying-community/project/blob/main/docs/openapi/任务审核与跟进.md)。
+
 ## 指派一条跟进
 
 先用常规令牌读取摘要并核对 `permissions.set_follow_up`。下列值只展示参数，实际采用服务器回读的版本号、可查看该任务的项目成员和未来时间。

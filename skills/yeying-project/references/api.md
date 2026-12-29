@@ -40,7 +40,9 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `execution-claim` | `POST /api/project/execution/claim` | Agent profile with `agent_execution` scope; saves run secret locally |
 | `execution-report` | `POST /api/project/execution/report` | Agent profile with `agent_execution` scope and the run secret |
 | `execution-target` | `POST /api/project/execution/target` | Project profile and task edit permission |
-| `execution-sync` | `POST /api/project/execution/sync` | Project profile and task edit permission |
+| `execution-sync` | `POST /api/project/execution/sync` | Project profile, `permissions.sync_github`, and the reviewed `--revision` for a version-bound request |
+
+The compact review includes `github_sync`, `tester_required` and per-kind `evidence.*.facts` when supported by Project. Missing metrics remain unknown. Keep the original review private for Tester. Re-read after linking a PR because the task revision may change. A successful sync only queues a check. Older calls without a revision do not guard against a changed target.
 
 For a target linked after a successful Agent report, pass `--reported-run-id` from the same `execution-review` response whose `next_step.action` is `link_target`. The server rejects the write if the task revision, latest report or recommended action has changed. This optional field can be omitted for compatible target updates while a run is in progress.
 

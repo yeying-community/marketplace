@@ -21,6 +21,15 @@ GATE_FIELDS = (
     "can_reject", "needs_reassignment", "decided_by", "decided_at", "evidence",
 )
 METRICS = ("runtime_seconds", "runs", "total_tokens", "cost_microusd")
+GITHUB_SYNC_FIELDS = ("state", "attempts", "max_attempts", "last_attempt_at", "next_at", "failure_code", "hold")
+TESTER_FIELDS = ("suite", "suite_revision", "case_ids")
+FACT_FIELDS = {
+    "pr": (),
+    "ci": ("check_count", "passed", "failed", "pending", "required_count", "missing_count", "missing_checks"),
+    "tester": ("run_id", "suite", "suite_revision", "passed", "failed", "skipped", "flaky", "occurred_at",
+               "missing_count", "missing_case_ids"),
+    "deployment": ("deployment_id", "environment", "gate_revision", "healthy_seconds", "occurred_at"),
+}
 
 
 def add_commands(subparsers) -> None:
@@ -57,6 +66,21 @@ def _follow_up(value: Any) -> dict | None:
     return None if value is None else _fields(value, FOLLOW_UP_FIELDS)
 
 
+def _delivery_fields(obj: dict, key: str, allowed: tuple[str, ...]) -> dict:
+    """Older servers omit the field. A null value means no current details."""
+    if key not in obj or obj[key] is None:
+        return _fields(obj, (key,))
+    details = _fields(obj[key], allowed)
+    for name, value in details.items():
+        if name in ("case_ids", "missing_case_ids", "missing_checks"):
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                continue
+        elif value is None or type(value) in (str, int):
+            continue
+        raise ReviewError("交付摘要格式无效，请核对 Project 服务版本")
+    return {key: details}
+
+
 def review_view(data: Any, task_id: int) -> dict:
     if not isinstance(data, dict) or "review" not in data:
         raise ReviewError("Project 未返回审核摘要，请核对服务版本")
@@ -69,11 +93,11 @@ def review_view(data: Any, task_id: int) -> dict:
         raise ReviewError("审核摘要的任务或版本无效，请重新读取")
     result = _fields(review, (
         "task_id", "project_id", "goal", "state", "revision", "paused", "acceptance", "repository",
-        "head_sha", "pull_number", "environment", "missing", "waiting_reason", "review_at", "follow_up_version",
+        "head_sha", "pull_number", "environment", "missing", "waiting_reason", "waiting_source", "review_at", "follow_up_version",
     ))
     result["risk"] = _fields(review.get("risk"), ("level", "previous", "reason", "revision"))
     result["permissions"] = _fields(review.get("permissions"), (
-        "configure_gates", "manage", "request", "set_follow_up", "resolve_follow_up",
+        "configure_gates", "manage", "request", "set_follow_up", "resolve_follow_up", "sync_github",
     ))
     result["follow_up"] = _follow_up(review.get("follow_up"))
     result["next_step"] = None if review.get("next_step") is None else _fields(review["next_step"], ("action", "kind", "owner_ids"))
@@ -84,9 +108,14 @@ def review_view(data: Any, task_id: int) -> dict:
     result["gates"] = {name: _fields(item, GATE_FIELDS) for name, item in gates.items()}
     evidence = review.get("evidence")
     # Laravel serializes an empty PHP array as [].
-    proofs = _fields({} if evidence == [] else evidence, ("pr", "ci", "tester", "deployment"))
-    result["evidence"] = {name: _fields(item, ("required", "status", "source", "url", "received_at"))
-                          for name, item in proofs.items()}
+    result.update(_delivery_fields(review, "github_sync", GITHUB_SYNC_FIELDS))
+    result.update(_delivery_fields(review, "tester_required", TESTER_FIELDS))
+    proofs = _fields({} if evidence == [] else evidence, tuple(FACT_FIELDS))
+    result["evidence"] = {}
+    for name, item in proofs.items():
+        proof = _fields(item, ("required", "status", "source", "url", "received_at"))
+        proof.update(_delivery_fields(item, "facts", FACT_FIELDS[name]))
+        result["evidence"][name] = proof
     raw_budget = data.get("budget")
     budget = _fields(raw_budget, ("enabled", "request_blockers"))
     for name, allowed in {

@@ -85,6 +85,64 @@ class ProjectReviewTest(unittest.TestCase):
         data["review"]["evidence"] = []
         self.assertEqual(project_review.review_view(data, 12)["review"]["evidence"], {})
 
+    def test_review_preserves_delivery_contract_and_filters_private_fields(self):
+        data = self.snapshot()
+        suite = {"suite": "project", "suite_revision": "a" * 40, "case_ids": ["PJ-AUTO-014", "PJ-AUTO-015"]}
+        sync = {"state": "retrying", "attempts": 2, "max_attempts": 6, "hold": "unverified",
+                "failure_code": "network", "last_attempt_at": "2026-12-26T12:00:00Z", "next_at": None}
+        facts = {
+            "ci": {"check_count": 5, "passed": 3, "failed": 0, "pending": 2, "required_count": 6,
+                   "missing_count": 1, "missing_checks": ["check:github-actions:phpunit"]},
+            "tester": {"suite": "project", "suite_revision": "a" * 40, "run_id": "batch-1", "passed": 1,
+                       "failed": 0, "skipped": 0, "flaky": 0, "occurred_at": 100, "missing_count": 1,
+                       "missing_case_ids": ["PJ-AUTO-015"]},
+            "deployment": {"deployment_id": "test", "gate_revision": 2, "environment": "test",
+                           "healthy_seconds": 600, "occurred_at": 110},
+        }
+        data["review"].update({
+            "waiting_source": "github", "permissions": {"sync_github": True, "other": "private-value"},
+            "tester_required": {**suite, "secret": "private-value"},
+            "github_sync": {**sync, "last_error": "private-value", "lease_token": "private-value"},
+            "evidence": {kind: {"facts": {**items, "internal": "private-value"}} for kind, items in facts.items()},
+        })
+        data["review"]["evidence"]["ci"]["facts"]["deployment_id"] = "private-value"
+        request, result = self.invoke(["execution-review", "--task-id", "12", "--profile", "project"], data)
+        request.assert_called_once()
+        review = result["review"]
+        self.assertEqual(review["permissions"], {"sync_github": True})
+        self.assertEqual(review["waiting_source"], "github")
+        self.assertEqual(review["tester_required"], suite)
+        self.assertEqual(review["github_sync"], sync)
+        self.assertEqual({k: v["facts"] for k, v in review["evidence"].items()}, facts)
+
+    def test_unavailable_delivery_details_are_not_invented(self):
+        data = self.snapshot()
+        data["review"].update({"tester_required": None, "github_sync": None})
+        data["review"]["evidence"]["ci"]["facts"] = None
+        _, result = self.invoke(["execution-review", "--task-id", "12"], data)
+        self.assertIsNone(result["review"]["tester_required"])
+        self.assertIsNone(result["review"]["github_sync"])
+        self.assertIsNone(result["review"]["evidence"]["ci"]["facts"])
+        for item, key in ((data["review"], "tester_required"), (data["review"], "github_sync"),
+                          (data["review"]["evidence"]["ci"], "facts")):
+            item[key] = "private-value"
+            self.invoke(["execution-review", "--task-id", "12"], data, False)
+            item[key] = None
+
+    def test_sync_binds_revision_and_does_not_retry_without_it(self):
+        args = ["execution-sync", "--task-id", "12", "--revision", "4"]
+        request, _ = self.invoke(args, None)
+        request.assert_called_once_with({}, "POST", "/api/project/execution/sync", {"task_id": 12, "revision": 4})
+        request, _ = self.invoke([*args[:-1], "0"], None, False)
+        request.assert_not_called()
+        with mock.patch.object(sys, "argv", ["project_api.py", *args]), \
+                mock.patch.object(project_api, "load_config", return_value={}), \
+                mock.patch.object(project_api, "request_api", side_effect=project_api.ProjectApiError("任务版本已更新")) as request, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project_api.main(), 1)
+        self.assertIn("任务版本已更新", err.getvalue())
+        request.assert_called_once_with({}, "POST", "/api/project/execution/sync", {"task_id": 12, "revision": 4})
+
     def test_inbox_preserves_scope_filter_page_and_omits_raw_payloads(self):
         response = {"page": 2, "filter": "waiting", "items": [{
             "task": {"id": 12, "name": "交付", "project_id": 3, "delivery_gates": "private-value"},

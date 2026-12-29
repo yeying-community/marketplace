@@ -398,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     execution_sync = subparsers.add_parser("execution-sync", help="请求重新核验任务的 GitHub 证据")
     execution_sync.add_argument("--task-id", type=int, required=True)
+    execution_sync.add_argument("--revision", type=int, help="使用当前审核摘要的修订号，防止重查已变更的目标")
 
     file_info = subparsers.add_parser("file-info", help="获取文件下载信息")
     file_info.add_argument("--file-id", type=int, required=True)
@@ -830,7 +831,10 @@ def main() -> int:
                 params["reported_run_id"] = args.reported_run_id
             data = request_api(config, "POST", "/api/project/execution/target", params)
         elif args.command == "execution-sync":
-            data = request_api(config, "POST", "/api/project/execution/sync", {"task_id": args.task_id})
+            params = {"task_id": project_review.positive(args.task_id)}
+            if args.revision is not None:
+                params["revision"] = project_review.positive(args.revision)
+            data = request_api(config, "POST", "/api/project/execution/sync", params)
         elif args.command == "file-info":
             data = request_api(config, "GET", "/api/project/task/filedetail", {"file_id": args.file_id})
         elif args.command == "download":

@@ -71,6 +71,8 @@ Run `execution-inbox --project-id 8 --filter auto` with regular project credenti
 
 With the appropriate project or task role, `execution-follow-up` can set one assignment using both the task revision and follow-up version. Include the owner, reason, next action, a time with an explicit offset, and the condition for resuming. Re-read on conflict or uncertain delivery. Approvals, changes to human-authored assignments and resolution require a signed-in person. See the [execution contract](references/execution-api.md) for examples.
 
+After linking a PR, re-read the review for the new revision, GitHub queue state, required Tester suite and evidence counts. When `review.permissions.sync_github` is true for the regular profile, `execution-sync --task-id 123 --revision 6` queues a check for the reviewed revision. Re-read on conflicts.
+
 ## Execution budgets and local stopping
 
 Task-wide authorization time, run count, Tokens and micro-USD limits are optional and cumulative across revisions, pauses and retries. Unknown usage stays unknown, client-reported costs remain unverified by provider billing, and increasing or removing an existing limit requires a logged-in human.

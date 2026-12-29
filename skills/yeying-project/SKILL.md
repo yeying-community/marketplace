@@ -93,7 +93,9 @@ python3 scripts/project_api.py execution-request --task-id 123 --revision 1
 python3 scripts/project_api.py execution-claim --task-id 123 --run-id 456 --source-tool codex --model "<model-id>" --session-id "<session-id>"
 python3 scripts/project_api.py execution-report --task-id 123 --run-id 456 --status running --summary "正在实现并验证"
 python3 scripts/project_api.py execution-target --task-id 123 --revision 1 --head-sha "<commit-sha>" --pull-number 78
-python3 scripts/project_api.py execution-sync --task-id 123
+# 如需重查，先核对关联后的新修订与权限。以下假设新修订是 2。
+python3 scripts/project_api.py execution-review --task-id 123 --profile project
+python3 scripts/project_api.py execution-sync --task-id 123 --revision 2
 
 # 将本机前台命令绑定到运行，Project 暂停或控制面断连时自动停止
 python3 scripts/project_execution_supervisor.py \
@@ -186,6 +188,10 @@ For automation-managed tasks, follow [references/execution-api.md](references/ex
 先用常规项目令牌运行 `execution-inbox --project-id <id> --filter auto`，按审核、等待、执行中的顺序读取当前账号的事项。需要某个分类时显式传 `review`、`waiting`、`running` 或 `all`。用 `execution-review --task-id <id>` 一次获取当前修订、风险、目标提交、证据、下一步、跟进和累计预算。默认使用受限令牌，只有常规令牌时显式加 `--profile project`。检查 `permissions` 和 `next_step`，执行成功、预算剩余或本地记录均不代表人工确认。
 
 用户授权安排跟进且具备权限时，使用常规项目令牌调用 `execution-follow-up`。同时携带刚读到的任务修订和跟进版本，明确跟进人、原因、下一步、带时区复查时间与恢复条件。跟进不改变任务状态或执行权限。写入超时或遇到冲突先回读，禁止直接换成新版本覆盖他人的处理。人工跟进、结束跟进和审批保留给网页登录的实际用户。只在有新决策、证据变化或需要人处理时反馈，避免把工作台、历史事件和原始日志复制到评论。字段及示例见[执行接口](references/execution-api.md)。
+
+### 核对交付证据
+
+从同一份 `execution-review` 的 `review` 读取交付目标、`tester_required` 和 `evidence.<kind>.facts`。在 Tester 批次开始前私下保存这份完整 JSON，供受信任的回传环境核对，禁止给旧报告换版本。用 `github_sync` 区分排队、重试和未核实的历史结果。需要主动重查时以 `--profile project` 读取，确认 `permissions.sync_github` 后将该次 `revision` 传给 `execution-sync`。成功只表示排队。超时或版本冲突先回读，禁止去掉版本或自动替换版本重试。
 
 ### 执行预算与停止反馈
 

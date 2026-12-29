@@ -73,6 +73,8 @@ python3 scripts/project_api.py projects
 
 有权限的常规令牌可用 `execution-follow-up` 指派跟进，传入任务修订、跟进版本、跟进人、原因、下一步、复查时间与恢复条件。只记录待办。实际审批、修改人工跟进和结束跟进都在网页处理。版本冲突时先回读，参数见[执行接口](references/execution-api.md)。
 
+关联 PR 后重新读取审核摘要，核对新修订、GitHub 核验进度、Tester 必测套件和证据统计。常规令牌读取的 `review.permissions.sync_github` 为真时，可用 `execution-sync --task-id 123 --revision 6` 按当前修订请求重查。遇到冲突先回读。
+
 ## 执行预算与本机停止
 
 任务可设置累计授权秒数、运行请求次数、Token 和微美元费用上限，默认均未设置。预算累计全部历史运行，修订、暂停恢复、重开或重新执行不清零。未知用量保持未知，客户端报告费用未经供应商账单核验。扩大或移除已有上限由实际用户在网页确认。
