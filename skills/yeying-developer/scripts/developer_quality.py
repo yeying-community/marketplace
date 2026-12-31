@@ -61,7 +61,40 @@ def criterion_ids(criteria: list[Any]) -> set[str]:
     return result
 
 
+def design_scope(value: dict) -> dict:
+    scripts = Path(__file__).resolve().parents[2] / "yeying-project" / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    try:
+        import project_design_gate as gate
+        return gate.scope_by_repo(value.get("design_scope"))
+    except (ImportError, RuntimeError) as exc:
+        raise QualityError(f"design_scope: {exc}") from exc
+
+
+def validate_design(value: dict) -> dict:
+    scope = design_scope(value)
+    import project_design_gate as gate
+    records = nonempty_list(value.get("design_pull_requests"), "design_pull_requests")
+    seen = set()
+    for data in records:
+        if not isinstance(data, dict):
+            raise QualityError("invalid design pull request")
+        repo = text(data.get("repository"), "repository")
+        if repo not in scope or repo in seen:
+            raise QualityError(f"unexpected or duplicate design PR for {repo}")
+        try:
+            gate.validate_design(data, scope[repo])
+        except gate.ProjectApiError as exc:
+            raise QualityError(str(exc)) from exc
+        seen.add(repo)
+    if seen != set(scope):
+        raise QualityError("missing design PR for " + ", ".join(sorted(set(scope) - seen)))
+    return {"repositories": sorted(seen), "online_verified": False}
+
+
 def validate_solution(value: dict[str, Any]) -> dict[str, Any]:
+    design_scope(value)
     for field in ("summary", "recommendation"):
         text(value.get(field), field)
     options = nonempty_list(value.get("options"), "options")
@@ -265,6 +298,8 @@ def doctor(args: argparse.Namespace) -> dict[str, Any]:
     project = Path(args.project_skill).expanduser()
     github = Path(args.github_skill).expanduser()
     checks["project_lifecycle"] = "ready" if (project / "scripts/project_lifecycle.py").is_file() else "missing"
+    checks["design_gate"] = "ready" if (project / "scripts/project_design_gate.py").is_file() else "missing"
+    checks["github_review"] = "ready" if (github / "scripts/github_review.py").is_file() else "missing"
     checks["project_api"] = "ready" if (project / "scripts/project_api.py").is_file() else "missing"
     checks["execution_archive"] = "ready" if (project / "scripts/project_execution_archive.py").is_file() else "missing"
     checks["github_delivery"] = "ready" if (github / "scripts/github_delivery.py").is_file() else "missing"
@@ -279,7 +314,7 @@ def doctor(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("solution", "verification", "pr"):
+    for name in ("solution", "design", "verification", "pr"):
         command = sub.add_parser(name)
         command.add_argument("--file", type=Path, required=True)
     check = sub.add_parser("doctor")
@@ -290,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "solution":
             result = validate_solution(read_object(args.file))
+        elif args.command == "design":
+            result = validate_design(read_object(args.file))
         elif args.command == "verification":
             result = validate_verification(read_object(args.file))
         elif args.command == "pr":

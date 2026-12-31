@@ -22,3 +22,5 @@ jobs:
         run: python3 -m unittest discover -s skills/yeying-github/tests -v
       - name: Test yeying-developer quality gates
         run: python3 -m unittest discover -s skills/yeying-developer/tests -v
+      - name: Test yeying-project lifecycle and execution
+        run: python3 -m unittest discover -s skills/yeying-project/tests -v

@@ -28,6 +28,17 @@ class LifecycleTest(unittest.TestCase):
         source.write_text(json.dumps(payload), encoding="utf-8")
         return lifecycle.add_record(state, kind, lifecycle.load_record(source), source)
 
+    def test_local_approval_cannot_authorize_entry_resume_or_rollback(self):
+        for current, target in [("approval", "implementation"), ("implementation", "implementation"),
+                                ("verification", "implementation"), ("delivery", "implementation"),
+                                ("verification", "verification"), ("delivery", "delivery")]:
+            state = self.state()
+            state.update(stage=current, approval={"by": "owner", "reference": "comment:1"})
+            before = json.dumps(state)
+            with self.subTest(current=current, target=target), self.assertRaises(lifecycle.ProjectApiError):
+                lifecycle.advance(state, target)
+            self.assertEqual(json.dumps(state), before)
+
     def test_stage_gates_require_analysis_approval_and_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -55,6 +66,11 @@ class LifecycleTest(unittest.TestCase):
             with self.assertRaises(lifecycle.ProjectApiError):
                 lifecycle.advance(state, "implementation")
             state["approval"] = {"by": "owner", "reference": "comment:1"}
+            with self.assertRaises(lifecycle.ProjectApiError):
+                lifecycle.advance(state, "implementation")
+            patch = mock.patch.object(lifecycle, "verify_design_gate", return_value={"gate_revision": 2})
+            patch.start()
+            self.addCleanup(patch.stop)
             lifecycle.advance(state, "implementation")
             self.record(state, "implementation", {
                 "files": ["skill"], "decisions": ["保留 JSON 原始记录"], "status": "done",
@@ -71,7 +87,8 @@ class LifecycleTest(unittest.TestCase):
             lifecycle.advance(state, "implementation")
             self.assertTrue(state["history"][-1]["rollback"])
 
-    def test_verification_requires_documentation_record(self):
+    @mock.patch.object(lifecycle, "verify_design_gate", return_value={"gate_revision": 2})
+    def test_verification_requires_documentation_record(self, _gate):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = self.state()

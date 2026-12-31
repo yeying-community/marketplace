@@ -99,7 +99,22 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
   --file /tmp/solution.json --publish
 ```
 
-发布方案后停止当前回合。后续回合重新读取 Project 讨论，只有拿到明确的审批人和可追溯引用后才能实施。方案被修改时必须重新记录和审批。
+方案使用 [design_scope 示例](references/development-workflow.md) 列出所有受影响仓库。负责人在 Project 方案评审依据中保留发布时的 `solution:<版本>`，修改方案后重新评审。`approve` 仅读取人工决定。
+
+### 独立设计文档 PR
+
+每个仓库只提交约定的 `docs/` 设计文档和必要索引。合并后在对应仓库运行 `design-pr`，共用同一个状态文件。所有仓库通过后才能开发、测试。
+
+```bash
+lifecycle="$HOME/.codex/skills/yeying-project/scripts/project_lifecycle.py"
+state="$PWD/.project/lifecycle-123.json"
+python3 "$lifecycle" approve --state "$state"
+# 独立设计文档 PR 合并后
+python3 "$lifecycle" design-pr --state "$state" --number 42 --publish
+python3 "$lifecycle" advance --state "$state" --to implementation
+```
+
+多仓库时，每个额外仓库传一次 `--checkout`。恢复、回退、测试前和交付前都要重跑对应阶段的在线检查，详见[生命周期](../yeying-project/references/lifecycle.md)。离线 `developer_quality.py design` 只检查材料格式和仓库覆盖。
 
 ### 实现和测试
 

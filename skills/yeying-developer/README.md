@@ -90,7 +90,22 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
   --file /tmp/solution.json --publish
 ```
 
-Stop while approval is pending. On a later turn, reread Project and record an approval reference. A revised solution requires a new record and approval.
+List all affected repositories in [design_scope](references/development-workflow.md). Ask the human reviewer to include the published `solution:<version>` in their Project decision. A revised solution requires a new review. The approve command only reads a human decision.
+
+### Independent design PRs
+
+Publish a separate PR per repository for the agreed design documents and indexes under `docs/`. Once merged, run `design-pr` from each checkout using the same absolute state path. Wait for all repositories before implementation or tests.
+
+```bash
+lifecycle="$HOME/.codex/skills/yeying-project/scripts/project_lifecycle.py"
+state="$PWD/.project/lifecycle-123.json"
+python3 "$lifecycle" approve --state "$state"
+# After the design PR has merged
+python3 "$lifecycle" design-pr --state "$state" --number 42 --publish
+python3 "$lifecycle" advance --state "$state" --to implementation
+```
+
+Add `--checkout` for each additional repository. Repeat the [online lifecycle check](../yeying-project/references/lifecycle.md) on resume, rollback, before testing and before delivery. The offline `developer_quality.py design` check covers format and repository coverage.
 
 ### Implementation and testing
 

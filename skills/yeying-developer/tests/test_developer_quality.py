@@ -8,7 +8,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import developer_quality
 
 
+SCOPE = {"repository": "org/app", "document_paths": ["docs/design.md"], "review_required": False,
+         "required_checks": ["upstream/github-actions/test"]}
+
+
 class DeveloperQualityTests(unittest.TestCase):
+    def test_offline_design_checks_identity_and_scope(self):
+        design = {"repository": "org/app", "branch": "main", "number": 1, "url": "https://github.com/org/app/pull/1",
+                  "state": "merged", "ci_status": "passed", "review_status": "unknown", "commit_sha": "a"*40,
+                  "document_paths": SCOPE["document_paths"], "checks": SCOPE["required_checks"], "changed_files": 1,
+                  "files": [{"filename": "docs/design.md", "status": "added"}]}
+        value = {"design_scope": [SCOPE], "design_pull_requests": [design]}
+        self.assertFalse(developer_quality.validate_design(value)["online_verified"])
+        for change in ({"number": True}, {"branch": "dev"}, {"state": "open"}, {"ci_status": "pending"},
+                       {"url": design["url"] + "?x"}, {"commit_sha": "a"*7}, {"review_status": "changes_requested"}):
+            with self.subTest(change=change), self.assertRaises(developer_quality.QualityError):
+                developer_quality.validate_design(dict(value, design_pull_requests=[dict(design, **change)]))
+        for rows in ([], [SCOPE, dict(SCOPE, repository="org/other")], [SCOPE, SCOPE],
+                     [dict(SCOPE, document_paths=["docs/../test.md"])], [dict(SCOPE, review_required=True)]):
+            with self.subTest(rows=rows), self.assertRaises(developer_quality.QualityError):
+                developer_quality.validate_design(dict(value, design_scope=rows))
+
     def write(self, directory, payload):
         path = Path(directory) / "evidence.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
@@ -16,7 +36,7 @@ class DeveloperQualityTests(unittest.TestCase):
 
     def test_solution_requires_option_comparison_and_full_criterion_coverage(self):
         payload = {
-            "summary": "Improve task delivery",
+            "design_scope": [SCOPE], "summary": "Improve task delivery",
             "options": [
                 {"name": "A", "tradeoffs": "small change"},
                 {"name": "B", "tradeoffs": "larger migration"},
@@ -38,7 +58,7 @@ class DeveloperQualityTests(unittest.TestCase):
 
     def test_solution_rejects_uncovered_acceptance_criterion(self):
         payload = {
-            "summary": "x", "options": ["A", "B"],
+            "design_scope": [SCOPE], "summary": "x", "options": ["A", "B"],
             "comparison": [{"option": "A", "reason": "safer"}, {"option": "B", "reason": "faster"}],
             "recommendation": "A", "acceptance_criteria": ["must work"],
             "test_plan": [{"id": "T", "kind": "unit", "acceptance_criteria": ["AC-999"],
@@ -50,7 +70,7 @@ class DeveloperQualityTests(unittest.TestCase):
 
     def test_solution_requires_each_option_in_comparison_once(self):
         payload = {
-            "summary": "x", "options": ["A", "B"],
+            "design_scope": [SCOPE], "summary": "x", "options": ["A", "B"],
             "comparison": [{"option": "A", "reason": "safer"}, {"option": "A", "reason": "repeated"}],
             "recommendation": "A", "acceptance_criteria": ["must work"],
             "test_plan": [{"id": "T", "kind": "unit", "acceptance_criteria": ["AC-001"],

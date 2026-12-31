@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import re
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+import project_design_gate as gate
 from project_agent_context import (
     add_agent_arguments,
     build_agent_context,
@@ -42,6 +44,7 @@ RECORD_KINDS = (
     "decision",
     "implementation",
     "documentation",
+    "design_pull_request",
     "verification",
     "pull_request",
     "review",
@@ -52,7 +55,8 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "solution": ("options", "comparison", "recommendation", "acceptance_criteria", "test_plan"),
     "documentation": ("paths", "status", "updated", "no_update_reason", "cross_project_impact"),
     "verification": ("commands", "environment", "passed", "results"),
-    "pull_request": ("repository", "branch", "commit_sha", "url"),
+    "design_pull_request": ("repository", "branch", "commit_sha", "url", "number", "approval"),
+    "pull_request": ("repository", "branch", "commit_sha", "url", "number", "verification_commit_sha"),
     "execution_archive": ("execution_id", "complete", "published_at"),
 }
 
@@ -234,17 +238,29 @@ def add_record(state: dict[str, Any], kind: str, payload: dict[str, Any], source
         raise ProjectApiError("verification.passed 必须是布尔值")
     if kind == "pull_request" and not isinstance(payload.get("commit_sha"), str):
         raise ProjectApiError("pull_request.commit_sha 必须是字符串")
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if kind in ("design_pull_request", "pull_request"):
+        repo = payload["repository"]
+        scope = approved_scope(state)
+        gate.require(repo in scope, "PR 仓库不在方案范围")
+        if kind == "design_pull_request":
+            gate.validate_design(payload, scope[repo])
+        else:
+            check_feature(state, payload)
     record = {
         "kind": kind,
         "recorded_at": now(),
         "source_name": source.name,
-        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "sha256": gate.digest(payload),
         "data": payload,
     }
-    previous = next((item for item in state["records"] if item["kind"] == kind), None)
+    previous = record_for(state, kind, payload["repository"] if kind in ("design_pull_request", "pull_request") else None)
     if previous and previous["sha256"] == record["sha256"]:
         return previous
+    if previous and kind in ("solution", "design_pull_request"):
+        invalidate(state, {"implementation", "documentation", "verification", "pull_request"})
+        if kind == "solution":
+            invalidate(state, {"design_pull_request"})
+            state["approval"] = None
     if previous:
         state.setdefault("previous_records", []).append(previous)
         state["records"].remove(previous)
@@ -253,31 +269,113 @@ def add_record(state: dict[str, Any], kind: str, payload: dict[str, Any], source
     return record
 
 
-def record_for(state: dict[str, Any], kind: str) -> dict[str, Any] | None:
-    return next((item for item in state.get("records", []) if item.get("kind") == kind), None)
+def invalidate(state: dict, kinds: set[str]) -> None:
+    for record in list(state["records"]):
+        if record["kind"] in kinds:
+            state.setdefault("previous_records", []).append(record)
+            state["records"].remove(record)
 
 
-def advance(state: dict[str, Any], target: str) -> None:
+def record_for(state: dict[str, Any], kind: str, repository: str | None = None) -> dict[str, Any] | None:
+    return next((item for item in state.get("records", []) if item.get("kind") == kind
+                 and (repository is None or item["data"].get("repository") == repository)), None)
+
+
+def approved_scope(state: dict) -> dict:
+    solution = record_for(state, "solution")
+    gate.require(solution and record_for(state, "analysis"), "缺少 analysis 或 solution")
+    return gate.scope_by_repo(solution["data"].get("design_scope"))
+
+
+def check_feature(state: dict, data: dict) -> None:
+    repo, number, sha = data["repository"], data["number"], data["commit_sha"]
+    design = record_for(state, "design_pull_request", repo)
+    gate.require(design and design["data"]["number"] != number and design["data"]["commit_sha"] != sha,
+                 f"{repo} 功能 PR 不得复用设计 PR")
+    gate.require(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), f"{repo} 功能提交 SHA 不完整")
+    gate.require(gate.positive(number) and data["url"] == f"https://github.com/{repo}/pull/{number}"
+                 and data["branch"] == "main", f"{repo} 功能 PR 路由不一致")
+    verification = record_for(state, "verification")
+    gate.require(verification and verification["data"].get("passed") is True and
+                 verification["data"].get("source_revisions", {}).get(repo) == sha == data["verification_commit_sha"],
+                 f"{repo} 功能 PR 必须对应验证通过的提交")
+
+
+def current_approval(state: dict, config: dict) -> tuple[dict, list]:
+    scope = approved_scope(state)
+    solution = record_for(state, "solution")
+    approval, messages = gate.approval_snapshot(state, config, solution, render_record_comment(state, solution))
+    repository = approval["task_binding"]["repository"]
+    gate.require(not repository or repository in scope, "Project 指定的仓库不在方案中")
+    return approval, messages
+
+
+def capture_design(state: dict, config: dict, number: int) -> dict:
+    before, _ = current_approval(state, config)
+    repo = gate.github_client().remote_repository("upstream")
+    scope = approved_scope(state)
+    gate.require(repo in scope, "当前仓库未获方案审批")
+    data = gate.github_design(scope[repo], number)
+    after, _ = current_approval(state, config)
+    gate.require(before == after, "采集设计 PR 时 Project 审批已变化")
+    data["approval"] = before
+    previous = record_for(state, "design_pull_request", repo)
+    if previous and same_design(previous["data"], data):
+        return previous
+    return add_record(state, "design_pull_request", data, Path("github-design.json"))
+
+
+def same_design(recorded: dict, current: dict) -> bool:
+    return all(recorded.get(key) == value for key, value in current.items() if key != "checked_at")
+
+
+def design_snapshot(state: dict, config: dict) -> tuple[dict, dict]:
+    approval, messages = current_approval(state, config)
+    ids = {}
+    for repo, scope in approved_scope(state).items():
+        record = record_for(state, "design_pull_request", repo)
+        gate.require(record and record["data"].get("approval") == approval, f"{repo} 缺少当前审批对应的设计 PR")
+        gate.validate_design(record["data"], scope)
+        gate.require(record["sha256"] == gate.digest(record["data"]), f"{repo} 设计证据摘要不符")
+        prefix = f"**设计 PR** {repo} "
+        candidates = [m for m in messages if m.get("msg", {}).get("text", "").startswith(prefix)]
+        latest = max(candidates, key=lambda m: m["id"], default=None)
+        gate.require(latest and latest["msg"]["text"] == render_record_comment(state, record),
+                     f"{repo} Project 最新设计 PR 与本地不符")
+        ids[repo] = latest["id"]
+    return approval, ids
+
+
+def verify_design_gate(state: dict, config_path=None, checkouts=()) -> dict:
+    scope = approved_scope(state)
+    for repo in scope:
+        gate.require(record_for(state, "design_pull_request", repo), f"{repo} 缺少 design_pull_request")
+    config = load_config(config_path)
+    approval, ids = design_snapshot(state, config)
+    paths = gate.checkout_map([Path.cwd(), *checkouts])
+    gate.require(set(paths) == set(scope), "工作区与 Project 方案仓库不一致，请为其他仓库传 --checkout")
+    for repo, row in scope.items():
+        data = record_for(state, "design_pull_request", repo)["data"]
+        with gate.checkout(paths[repo]):
+            current = gate.github_design(row, data["number"])
+        gate.require(same_design(data, current), f"{repo} GitHub 设计 PR 证据已变化")
+    gate.require((approval, ids) == design_snapshot(state, config), "检查期间 Project 版本或审批变化")
+    return {**approval, "design_message_ids": ids}
+
+
+def advance(state: dict[str, Any], target: str, *, config_path=None, checkouts=()) -> None:
     if target not in STAGES:
         raise ProjectApiError(f"未知生命周期阶段: {target}")
     current = state["stage"]
-    if current == target:
+    guarded = target in ("implementation", "verification", "delivery")
+    if current == target and not guarded:
         return
-    current_index = STAGES.index(current)
-    target_index = STAGES.index(target)
-    if target_index < current_index:
-        rollback_pairs = {
-            ("verification", "implementation"),
-            ("delivery", "implementation"),
-            ("audit", "delivery"),
-        }
-        if (current, target) not in rollback_pairs:
-            raise ProjectApiError(f"不允许从 {current} 回退到 {target}")
-        state["stage"] = target
-        state["updated_at"] = now()
-        state.setdefault("history", []).append({"stage": target, "at": state["updated_at"], "rollback": True})
-        return
-    if target_index != current_index + 1:
+    step = STAGES.index(target) - STAGES.index(current)
+    if step < 0 and (current, target) not in {
+        ("verification", "implementation"), ("delivery", "implementation"), ("audit", "delivery")
+    }:
+        raise ProjectApiError(f"不允许从 {current} 回退到 {target}")
+    if step > 1:
         raise ProjectApiError(f"阶段只能逐步推进，当前 {current}，目标 {target}")
 
     required: dict[str, str] = {
@@ -291,8 +389,11 @@ def advance(state: dict[str, Any], target: str) -> None:
     record_kind = required.get(target)
     if record_kind and not record_for(state, record_kind):
         raise ProjectApiError(f"进入 {target} 前必须记录 {record_kind} 产物")
-    if target == "implementation" and not state.get("approval"):
-        raise ProjectApiError("进入 implementation 前必须记录人工方案确认")
+    if target in ("audit", "completed"):
+        for repo in approved_scope(state):
+            feature = record_for(state, "pull_request", repo)
+            gate.require(feature, f"{repo} 缺少功能 PR")
+            check_feature(state, feature["data"])
     if target == "verification":
         implementation = record_for(state, "implementation")
         documentation = record_for(state, "documentation")
@@ -309,9 +410,20 @@ def advance(state: dict[str, Any], target: str) -> None:
         if not pr or not pr["data"].get("url") or not pr["data"].get("commit_sha"):
             raise ProjectApiError("完成审计前必须记录 PR URL 和 commit SHA")
 
+    if guarded:
+        verified = verify_design_gate(state, config_path, checkouts)
+        state["approval"] = verified
+        state["design_checked_at"] = now()
+    if current == target:
+        return
+    if step < 0 and target == "implementation":
+        invalidate(state, {"verification", "pull_request"})
     state["stage"] = target
     state["updated_at"] = now()
-    state.setdefault("history", []).append({"stage": target, "at": state["updated_at"]})
+    event = {"stage": target, "at": state["updated_at"]}
+    if step < 0:
+        event["rollback"] = True
+    state.setdefault("history", []).append(event)
 
 
 def render_record_comment(state: dict[str, Any], record: dict[str, Any]) -> str:
@@ -319,15 +431,19 @@ def render_record_comment(state: dict[str, Any], record: dict[str, Any]) -> str:
     data = record["data"]
     summary = record_summary(record["kind"], data)
     sections = [summary]
+    if record["kind"] == "solution" and data.get("design_scope"):
+        sections.append(gate.solution_text(data))
+        sections.append(f"请在方案评审依据中注明 `solution:{record['sha256'][:16]}`。")
     if data.get("next_step"):
         sections.append(f"**下一步** {data['next_step']}")
     url = data.get("document_url")
     if isinstance(url, str) and url.startswith(("https://", "http://")):
         sections.append(f"[查看方案文档]({url})")
-    if record["kind"] != "execution_archive":
+    if record["kind"] not in ("execution_archive", "design_pull_request"):
+        # Reproduce the published text even after a different client resumes the task.
         agent = data.get("agent") or state.get("agent") or {}
-        source_tool = agent.get("source_tool") or data.get("source_tool") or state.get("source_tool")
-        model_name = primary_model(agent) or data.get("model") or state.get("model")
+        source_tool = agent.get("source_tool") or data.get("source_tool")
+        model_name = primary_model(agent) or data.get("model")
         if source_tool or model_name:
             tool_label = f"`{source_tool}`" if source_tool else "未提供"
             model_label = f"`{model_name}`" if model_name else "未提供"
@@ -345,7 +461,8 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
     if kind == "solution":
         criteria = data.get("acceptance_criteria", [])
         if isinstance(criteria, list):
-            criteria = "\n".join(f"- {item}" for item in criteria if isinstance(item, str))
+            criteria = "\n".join(f"- {item}" if isinstance(item, str) else
+                                 f"- {item['id']} {item['description']}" for item in criteria)
         result = f"**推荐方案** {summary or data.get('recommendation', '')}"
         return result + (f"\n\n**验收标准**\n\n{criteria}" if isinstance(criteria, str) and criteria else "")
     if kind == "documentation":
@@ -353,6 +470,14 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
     if kind == "verification":
         result = "通过" if data.get("passed") is True else "未通过"
         return f"**验证结果** {result}" + (f"。{summary}" if summary else "")
+    if kind == "design_pull_request":
+        approval = data["approval"]
+        return (f"**设计 PR** {data['repository']} [#{data['number']}]({data['url']}) · main · 已合并\n\n"
+                f"- head `{data['commit_sha']}` · CI {data['ci_status']} · review {data['review_status']}\n"
+                f"- 方案 #{approval['solution_message_id']} · 关卡修订 {approval['gate_revision']}\n"
+                f"- 文档 {', '.join(data['document_paths'])}\n"
+                f"- 核验 {data['checked_at']} · {', '.join(data['checks'])}\n"
+                + " ".join(f"[检查 {i}]({url})" for i, url in enumerate(data["check_urls"], 1)))
     if kind == "pull_request":
         return f"**交付** [查看 PR]({data.get('url', '')}) · `{data.get('commit_sha', '')}`" + (f"\n\n{summary}" if summary else "")
     if kind == "execution_archive":
@@ -442,14 +567,23 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--config", help="Project TOML 配置文件")
     add_agent_arguments(archive, include_source_tool=True)
 
-    approve = sub.add_parser("approve", help="记录外部负责人对方案的明确确认")
+    design = sub.add_parser("design-pr", help="从当前仓库在线核验并记录设计 PR")
+    design.add_argument("--state", type=Path, required=True)
+    design.add_argument("--number", type=int, required=True)
+    design.add_argument("--config")
+    design.add_argument("--publish", action="store_true")
+
+    approve = sub.add_parser("approve", help="只读核验 Project 人工关卡并缓存引用")
+    approve.add_argument("--config")
     approve.add_argument("--state", type=Path, required=True)
-    approve.add_argument("--by", required=True, help="确认人名称或 Project 用户 ID")
-    approve.add_argument("--reference", required=True, help="确认评论、决策或会议记录的可追溯引用")
+    approve.add_argument("--by", help="可选，核对实际决策人 ID")
+    approve.add_argument("--reference", help="可选，核对方案评论 ID")
 
     stage = sub.add_parser("advance", help="通过门禁推进一个生命周期阶段")
     stage.add_argument("--state", type=Path, required=True)
     stage.add_argument("--to", choices=STAGES, required=True)
+    stage.add_argument("--config")
+    stage.add_argument("--checkout", type=Path, action="append", default=[], help="额外仓库工作区，可重复")
 
     show = sub.add_parser("show", help="查看当前生命周期状态")
     show.add_argument("--state", type=Path, required=True)
@@ -489,6 +623,11 @@ def main() -> int:
             state["source_tool"] = current_agent.get("source_tool") or "unknown"
             state["model"] = primary_model(current_agent)
             payload = load_record(args.file)
+            if args.kind == "design_pull_request":
+                raise ProjectApiError("请使用 design-pr 从 GitHub 采集，不接受本地文件")
+            if args.kind == "solution" and args.publish:
+                gate.scope_by_repo(payload.get("design_scope"))
+                payload["task_binding"] = gate.project_context(state, load_config(args.config))[0]
             payload["agent"] = current_agent
             record = add_record(state, args.kind, payload, args.file)
             if args.publish:
@@ -505,17 +644,33 @@ def main() -> int:
                 record["published"] = publish_record(state, record, args.config)
             write_json(args.state, state)
             result = {"kind": record["kind"], "executionId": payload["execution_id"], "manifestSha256": payload["manifest_sha256"], "published": bool(record.get("published"))}
+        elif args.command == "design-pr":
+            state = load_state(args.state)
+            config = load_config(args.config)
+            record = capture_design(state, config, args.number)
+            if args.publish:
+                # A lost POST response must not generate a new timestamp and duplicate the comment.
+                write_json(args.state, state)
+                publish_record(state, record, args.config)
+                approval, messages = current_approval(state, config)
+                gate.require(approval == record["data"]["approval"] and any(
+                    m["msg"].get("text") == render_record_comment(state, record) for m in messages),
+                    "无法回读已发布的设计 PR 或 Project 审批已变化")
+                record["published"] = True
+            write_json(args.state, state)
+            result = record["data"]
         elif args.command == "approve":
             state = load_state(args.state)
-            if state["stage"] not in ("approval", "solution"):
-                raise ProjectApiError("只有方案阶段可以记录批准")
-            state["approval"] = {"by": args.by, "reference": args.reference, "approved_at": now()}
+            approval, _ = current_approval(state, load_config(args.config))
+            gate.require(not args.by or args.by == str(approval["decided_by"]), "决策人不匹配")
+            gate.require(not args.reference or args.reference == str(approval["solution_message_id"]), "方案引用不匹配")
+            state["approval"] = approval
             state["updated_at"] = now()
             write_json(args.state, state)
-            result = {"approved": True, "by": args.by, "reference": args.reference}
+            result = approval
         elif args.command == "advance":
             state = load_state(args.state)
-            advance(state, args.to)
+            advance(state, args.to, config_path=args.config, checkouts=args.checkout)
             write_json(args.state, state)
             result = {"stage": state["stage"], "updatedAt": state["updated_at"]}
         elif args.command == "show":
@@ -526,8 +681,11 @@ def main() -> int:
             result = {"output": str(args.output), "stage": state["stage"], "records": len(state["records"])}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (ProjectApiError, OSError, KeyError, ValueError) as exc:
+    except ProjectApiError as exc:
         print(f"错误: {exc}", file=sys.stderr)
+        return 1
+    except (ImportError, RuntimeError, OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
+        print(f"错误: 依赖、远端响应或证据无效 ({type(exc).__name__})", file=sys.stderr)
         return 1
 
 

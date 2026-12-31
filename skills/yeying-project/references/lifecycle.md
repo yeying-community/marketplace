@@ -11,7 +11,7 @@
 | `intake` | 用户请求、任务标题、范围初稿 | 任务已创建并绑定工作区 |
 | `analysis` | 需求理解、现状证据、范围/非目标、约束和风险 | 分析记录已写入任务或生命周期文件 |
 | `solution` | 至少一种可行方案、方案对比、推荐方案、验收标准、测试计划 | 方案记录已写入 |
-| `approval` | 负责人确认、确认人和可追溯引用 | 方案确认已记录 |
+| `approval` | Project 人工评审和每个仓库的独立设计 PR | 人工结论、审批版本、文件范围、合并、检查及最终 head 均已在线复核 |
 | `implementation` | 修改文件、关键决策、实现过程 | 已完成获批方案的实现 |
 | 文档收口记录（`documentation`） | 检查/更新的 `docs`、`books/yeying` 路径、无需更新理由、跨项目影响 | 在 `implementation` 完成后、`verification` 前记录；PlantUML 仅在复杂流程需要时记录 |
 | `verification` | 命令、结果、时间、环境、失败信息、测试用例位置 | `passed=true`，覆盖验收标准和文档收口；任务级测试用例遵守 [testing.md](testing.md)，E2E 用例放在共享 `tester` 仓库 |
@@ -43,7 +43,7 @@ python3 scripts/project_lifecycle.py create \
 
 新状态文件统一写入工作区根目录的 `.project/`：任务绑定为 `task-<task-id>.json`，生命周期为 `lifecycle-<task-id>.json`，执行状态为 `execution-<task-id>.json`，执行归档目录为 `execution-<task-id>/`。例如任务 123 对应 `.project/task-123.json` 和 `.project/lifecycle-123.json`。不同任务使用不同文件，因此可以在同一工作区并行执行。状态文件不得写入 AK/SK，Git 应忽略根目录下的 `/.project/`。旧工作区根目录的 `.project-task-<task-id>.json`、`.project-lifecycle-<task-id>.json` 和 `.project-execution-*` 路径仍可读取；若旧状态已存在，工具会沿用原路径避免创建分叉。完成一次性迁移到 `.project/` 后，后续状态会统一写入新目录。
 
-每种产物使用一个 JSON 对象记录，并通过 SHA-256 幂等替换同一类型的旧版本：
+设计与功能 PR 按类型和仓库分别存储。每份产物按 SHA-256 去重，保留被替换版本：
 
 ```bash
 python3 scripts/project_lifecycle.py record --state .project/lifecycle-123.json \
@@ -64,16 +64,41 @@ python3 scripts/project_lifecycle.py record --state .project/lifecycle-123.json 
 - `pull_request`：`repository`、`branch`、`commit_sha`、`url`、`number`、`state`、`ci`、`review`、`merged_at`；
 - `execution_archive`：`execution_id`、`manifest_sha256`、`complete`、`missing`、`published_at`。
 
-申请审批时，在任务中写清推荐方案、具体验收条件及需要谁决定什么。涉及架构、API、权限、跨项目行为或后续维护约定时，按被改项目已有目录在 `docs/` 新建或更新方案。文档有远端版本后，通过 `document_url` 引用任务成员可访问的提交固定链接或 PR。审批时记录所审版本，实质性修订后重新确认。小型局部调整用任务摘要和交付 PR 即可。
+申请审批时，在任务中写清推荐方案、具体验收条件及需要谁决定什么。涉及架构、API、权限、跨项目行为或后续维护约定时，按被改项目已有目录在 `docs/` 新建或更新方案。文档有远端版本后，通过 `document_url` 引用任务成员可访问的提交固定链接或 PR。审批时记录所审版本，实质性修订后重新确认。所有开发任务都需要独立设计 PR。
 
 记录默认保存在本地。需要成员行动、计划发生变化或有验收结果时才加 `--publish`。可用 `summary` 写一句面向成员的结论，`next_step` 写负责人及下一步。方案评论将验收标准逐条显示为 Markdown 列表，并展示执行工具和模型。交付时可在 PR 记录的 `summary` 中合并验证结果和剩余问题。结构化详情和被修订的历史记录随生命周期快照进入执行归档。
 
-负责人确认后记录审批人和可追溯引用。
+## 方案版本与独立设计 PR
+
+在 `solution` 中增加 `design_scope`，为每个受影响仓库提供一项。下例是方案的一部分。
+
+```json
+{
+  "design_scope": [
+    {
+      "repository": "yeying-community/example",
+      "document_paths": ["docs/example-design.md"],
+      "index_paths": ["docs/README.md"],
+      "required_checks": ["upstream/github-actions/check", "origin/github-actions/check"],
+      "review_required": true
+    }
+  ]
+}
+```
+
+`document_paths` 中的设计文件都要修改，`index_paths` 仅允许额外索引。路径限于 `docs/` 下的 Markdown、MDX 或 reStructuredText。按仓库实际策略填写检查，格式为 `upstream/应用 slug/检查名` 或 `origin/status/提交状态名称`。至少指定一项。强制人工审查时设 `review_required=true`，其余情况仍记录审查状态。检查来源、结论和完整 head 均须匹配。客户端不会推断仓库的全部保护规则。
+
+1. 发布方案时，客户端从 Project 绑定任务、负责人、正文摘要及适用的任务修订。在 Project 的“确认关卡 → 方案评审”里，由人工决策人把方案评论显示的 `solution:<16 位摘要>` 写入依据。该版本号用于核对所审内容。Agent 不调用审批接口。普通任务核对 `delivery_gates.solution`，已启用协作的任务使用 `execution-review` 的同一份任务版本和关卡。读取失败即停止。
+2. 只读运行 `approve` 核对关卡。历史 `--by`、`--reference` 只能额外校验决策人 ID 和方案评论 ID。旧本地审批、缺少版本的旧方案和未发布材料均不能放行。升级时保留旧记录，按当前范围重新发布并评审。
+3. 在各产品仓库单独提交文档 PR，禁止混入代码或测试。合并后从对应工作区运行 `design-pr`，指定共享的绝对状态文件路径。它读取 GitHub 的最终差异和检查结果，核对文件总数、重命名双方路径和适用审查，再次读取 Project 后写入独立的设计记录。`--publish` 发布并回读证据。不要把设计 PR 写入功能交付目标。
+4. 重新进入开发、验证、交付或回退前执行对应 `advance`，即使当前已处在该阶段。每个额外仓库追加一次 `--checkout /path/to/other`。缺证、版本变化、超时或无法从最近 100 条讨论确认最新记录时，保留现状，记录一次具体阻塞并重新核实。功能 PR 的 `verification_commit_sha` 和 `commit_sha` 必须等于该仓库验证记录 `source_revisions` 中的 SHA。
 
 ```bash
-python3 scripts/project_lifecycle.py approve \
-  --state .project/lifecycle-123.json --by "user-id-or-name" \
-  --reference "Project 评论 ID 或会议记录链接"
+lifecycle="$HOME/.codex/skills/yeying-project/scripts/project_lifecycle.py"
+state="$PWD/.project/lifecycle-123.json"
+python3 "$lifecycle" approve --state "$state"
+# 独立文档 PR 合并后在对应仓库执行
+python3 "$lifecycle" design-pr --state "$state" --number 42 --publish
 ```
 
 阶段推进由门禁检查完成：
@@ -93,7 +118,7 @@ python3 scripts/project_lifecycle.py advance --state .project/lifecycle-123.json
 
 ## 方案确认与等待
 
-方案发布后，如果需要负责人确认，Agent 结束当前生成回合即可。等待不是后台驻留状态：skill 不轮询 Project、不发送心跳、也不定时唤醒模型，因此不会自行产生新的模型调用。用户后续回复后，宿主启动新回合，Agent 必须重新读取任务讨论：明确批准则记录确认引用，提出修改则保留旧方案并记录新方案，拒绝则记录决定并停止。宿主的订阅或 token 计费规则不由 skill 定义。
+方案发布后，如果需要负责人确认，Agent 结束当前生成回合即可。等待不是后台驻留状态：skill 不轮询 Project、不发送心跳、也不定时唤醒模型，因此不会自行产生新的模型调用。用户后续回复后，宿主启动新回合，Agent 必须重新读取任务讨论：实际人工关卡批准当前版本后核验独立设计 PR，提出修改则保留旧方案并记录新方案，拒绝则记录决定并停止。宿主的订阅或 token 计费规则不由 skill 定义。
 
 ## 流程图（复杂任务可选）
 
@@ -110,7 +135,12 @@ stop
 start
 :重读最新讨论;
 if (批准?) then (是)
-  :记录确认引用;
+  :在线核对方案版本并发布独立设计 PR;
+  if (全部仓库已合并并核验?) then (是)
+    :记录设计证据;
+  else (否)
+    stop
+  endif
   :实施;
   :记录 docs/books 文档收口;
   :验证;

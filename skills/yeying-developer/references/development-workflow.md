@@ -51,6 +51,13 @@ Create local JSON records that match the lifecycle contract. The solution record
 ```json
 {
   "summary": "Short problem and recommendation",
+  "design_scope": [{
+    "repository": "yeying-community/example",
+    "document_paths": ["docs/feature-design.md"],
+    "index_paths": ["docs/README.md"],
+    "required_checks": ["upstream/github-actions/check", "origin/github-actions/check"],
+    "review_required": true
+  }],
   "options": [
     {"name": "Option A", "tradeoffs": "..."},
     {"name": "Option B", "tradeoffs": "..."}
@@ -82,6 +89,21 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
 ```
 
 End the turn while approval is pending. On a later turn, reread the task discussion and record the approval reference. A revised solution gets a new record and a new approval. Do not replace the historical record.
+
+## Independent design PRs
+
+Use the [lifecycle contract](../../yeying-project/references/lifecycle.md) for the Project solution version, check identifiers, online checks and migration. After a human approves the published solution version in Project, use `approve` to read the decision. Publish only the declared design documents and optional indexes in a dedicated PR from each contributor main. Wait for merge before any feature edits or tests. Record each PR from its own checkout using the same absolute state path.
+
+```bash
+lifecycle="$HOME/.codex/skills/yeying-project/scripts/project_lifecycle.py"
+state="$PWD/.project/lifecycle-123.json"
+python3 "$lifecycle" approve --state "$state"
+# After the independent documentation PR merges
+python3 "$lifecycle" design-pr --state "$state" --number 42 --publish
+python3 "$lifecycle" advance --state "$state" --to implementation
+```
+
+For multiple repositories add `--checkout /path/to/other` to each gated advance. Repeat the relevant advance before resuming work, starting verification (`--to verification`) and publishing the feature PR (`--to delivery`). A nonzero exit stops the operation. Record the blocker and resume only after checking the current evidence again.
 
 ## Implementation
 

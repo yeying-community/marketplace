@@ -9,6 +9,8 @@ The Developer workflow combines established open-source engineering practices wi
 | Task identity | Project task, project ID, repository, task revision, owner, current discussion | Any binding or revision mismatch |
 | Analysis | Understanding, scope, non-goals, constraints, evidence, risks, unanswered questions | Missing evidence or unresolved high-risk decision |
 | Solution | Compared options, recommendation, acceptance criteria, test plan, docs and rollback impact | No feasible option, uncovered criterion, or approval absent |
+| Solution decision | Current Project solution gate, reviewer, decision time and published solution identifier | Local approval only, task drift, changed decision or failed Project read |
+| Design PRs | Published Project evidence per repository, merged docs-only changes, current final head, declared checks and applicable review | Missing repository, incomplete file list, mixed change, stale head, failed or missing check |
 | Implementation | Changed paths, decisions, regression coverage, no unrelated files | Scope drift, dirty unrelated work, or approval changed |
 | Documentation | `docs` and `books/yeying` closeout with paths and cross-project impact | Closeout missing before verification |
 | Verification | Fresh commands, environment, exit codes, criterion coverage, test report links | Failure, skip, block, flake, stale artifact, or untrusted environment |
@@ -23,6 +25,8 @@ Use the exact `flow-item-id` values returned by a fresh Project task read for st
 A solution must state what is observable from a user, API, operator, or stored-data boundary. Avoid acceptance criteria such as “code is improved” or “the command succeeds”. Include compatibility, migration, security, operational, and rollback effects when the change touches them.
 
 Compare at least two feasible options. The comparison should explain behavior, complexity, failure modes, maintenance cost, and testability. Record why the rejected option was not chosen. A changed requirement or material design decision invalidates the old approval and requires a new solution record.
+
+Use `developer_quality.py design --file <bundle.json>` to check a bundle containing `design_scope` from the solution and a `design_pull_requests` array of collected records. This checks structure and coverage only. The result has `online_verified=false`. The Project lifecycle always rereads both services before permitting work.
 
 ## Implementation quality
 
