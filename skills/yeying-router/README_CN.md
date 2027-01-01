@@ -43,7 +43,8 @@ git -C ~/code/router-catalog var GIT_AUTHOR_IDENT
 | --- | --- |
 | `schema_version` | 必填，当前为 `1` |
 | `router_repo` | 专用仓库根目录，要求干净的 `main`、个人 `origin` 和社区 `upstream` |
-| `provider_rotation` | 默认 `all`，每次核验全部供应商。设为 `weekly` 后，每次仅核验上海时间当天的一组 |
+| `provider_scope` | 可选，填写不重复的规范 provider ID 列表。省略时保持全目录行为，见[供应商范围](references/provider-scope-and-dual-host.md) |
+| `provider_rotation` | 默认 `all`，作用于配置范围内的供应商。设为 `weekly` 后，每次仅核验上海时间当天的一组 |
 | `state_dir`、`lock_file` | 仓库外的私有回执目录和非阻塞锁。目录权限为 `0700` |
 | `codex_command`、`codex_home` | 用 `command -v codex` 确认实际执行路径。私有 `CODEX_HOME` 目录权限为 `0700`，包含两个 Skill、模型认证和 MCP 设置 |
 | `search_mcp_server` | 改为该账号已启用的搜索 MCP 服务名。搜索网关须能检索官方域名，还需要可读取原文的工具 |
@@ -79,6 +80,10 @@ python3 scripts/catalog_cycle.py status
 
 这等价于直接执行 `python3 scripts/catalog_cycle.py --config ~/.config/yeying/router/catalog.json run`。有确证变更时，生成增量 JSON、唯一且幂等的 migration、测试和核验记录。通过 `go test ./internal/admin/model` 和发布预检后，用 `yeying-github` 从个人 `main` 向社区 `main` 交付 PR。无变化时不创建空 PR。不合并、不执行生产迁移，不修改人工维护的渠道价格、启停、端点和分组路由。
 
+### 供应商范围与双机部署
+
+`provider_scope` 可为每台主机指定 provider ID 白名单，`all` 和 `weekly` 只作用于该范围。国内与非国内初始分组、两台主机的共享 Fork 调度、发布竞争保护和恢复步骤见[供应商范围与双机运行](references/provider-scope-and-dual-host.md)。
+
 ### 每周覆盖一次
 
 在私有配置中加入 `"provider_rotation": "weekly"`。用 `plan` 查看周一到周日的分组和当天的 `selected`，无需调用模型。每家供应商每周只分配一天，每天的家数最多相差一家，同等条件下优先分散模型较多的供应商。以 22 家为例，一天核验 4 家，其余六天各 3 家。
@@ -96,4 +101,4 @@ CRON_TZ=Asia/Shanghai
 0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-router/scripts/catalog-scheduled.sh" >> "$HOME/.local/state/yeying/router-catalog/scheduler.log" 2>&1
 ```
 
-只在一台主机为同一个 Fork 配置一条任务。控制器的文件锁覆盖手工和定时调用，重叠运行会跳过。用 `crontab -l` 确认条目，首次触发后检查 `scheduler.log`、`status` 和本次回执。为调度日志单独配置轮转。停用时在 `crontab -e` 中删除这一行即可。故障处理及自定义路径见[服务器手册](references/server-runbook.md)。
+每个控制器配置只添加一条任务。同一台主机上的手工运行和定时运行由本地文件锁避免重叠。两台主机共用 Fork 时，需要按[供应商范围](references/provider-scope-and-dual-host.md)配置互斥范围、错开时段并处理远端 head 冲突。用 `crontab -l` 确认条目，首次触发后检查 `scheduler.log`、`status` 和本次回执。为调度日志单独配置轮转。停用时在 `crontab -e` 中删除这一行即可。故障处理及自定义路径见[服务器手册](references/server-runbook.md)。

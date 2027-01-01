@@ -43,7 +43,8 @@ Edit `~/.config/yeying/router/catalog.json` (mode `0600`). Each invocation reads
 | --- | --- |
 | `schema_version` | Required value `1` |
 | `router_repo` | Dedicated clean `main` checkout with contributor `origin` and community `upstream` |
-| `provider_rotation` | Defaults to `all` for the entire catalog. Use `weekly` for one group per Shanghai calendar day |
+| `provider_scope` | Optional unique list of canonical provider IDs. Omit it to keep full-catalog behavior. See [provider scope](references/provider-scope-and-dual-host.md) |
+| `provider_rotation` | Defaults to `all` for the configured scope. Use `weekly` for one group per Shanghai calendar day |
 | `state_dir`, `lock_file` | Private receipts and nonblocking lock outside the checkout. Use directories with mode `0700` |
 | `codex_command`, `codex_home` | Check the executable with `command -v codex`. Private `CODEX_HOME` with mode `0700` contains both Skills, authentication and MCP settings |
 | `search_mcp_server` | Replace the placeholder with an enabled MCP search server. Search the provider domains and provide a tool for reading original pages |
@@ -77,6 +78,10 @@ python3 scripts/catalog_cycle.py status
 
 The wrapper runs `python3 scripts/catalog_cycle.py --config ~/.config/yeying/router/catalog.json run`. Verified changes produce an incremental snapshot, unique idempotent migration, tests and a verification record. Delivery through `yeying-github` follows `go test ./internal/admin/model` and PR preflight. No change produces no empty PR. The workflow never merges, migrates production or edits manual channel switches, prices, endpoints or group routes.
 
+### Provider scopes and two hosts
+
+See [provider scope and dual-host operation](references/provider-scope-and-dual-host.md) for the optional `provider_scope` allowlist, the domestic and non-domestic assignments, shared-fork scheduling, and recovery checks. When `provider_scope` is configured, `all` and `weekly` apply only to those provider IDs.
+
 ### Weekly coverage
 
 Set `"provider_rotation": "weekly"` in the private config. The `plan` command previews all seven groups and today's `selected` IDs without invoking Codex. Each provider appears once. Daily provider counts differ by at most one. The allocator distributes larger model catalogs first. For 22 providers, one day has four providers and the other six have three each.
@@ -94,4 +99,4 @@ CRON_TZ=Asia/Shanghai
 0 23 * * * umask 077 && bash "$HOME/.codex/skills/yeying-router/scripts/catalog-scheduled.sh" >> "$HOME/.local/state/yeying/router-catalog/scheduler.log" 2>&1
 ```
 
-Use one host and one entry per fork. The controller lock skips overlapping scheduled and manual runs. Inspect `crontab -l`, then check `scheduler.log`, `status` and the receipt after the first scheduled run. Rotate the scheduler log separately. Remove only that entry to stop recurrence. See [server operations](references/server-runbook.md) for recovery and custom paths.
+Use one entry per controller configuration. The local controller lock skips overlapping scheduled and manual runs on the same host. Two hosts sharing a fork need disjoint provider scopes, staggered schedules and stale-head handling as described in [provider scope](references/provider-scope-and-dual-host.md). Inspect `crontab -l`, then check `scheduler.log`, `status` and the receipt after the first scheduled run. Rotate the scheduler log separately. Remove only that entry to stop recurrence. See [server operations](references/server-runbook.md) for recovery and custom paths.
