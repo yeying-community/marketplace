@@ -196,6 +196,8 @@ For automation-managed tasks, follow [references/execution-api.md](references/ex
 
 先用常规项目令牌运行 `execution-inbox --project-id <id> --filter auto`，按审核、等待、执行中的顺序读取当前账号的事项。需要某个分类时显式传 `review`、`waiting`、`running` 或 `all`。用 `execution-review --task-id <id>` 一次获取当前修订、风险、目标提交、证据、下一步、跟进和累计预算。默认使用受限令牌，只有常规令牌时显式加 `--profile project`。检查 `permissions` 和 `next_step`，执行成功、预算剩余或本地记录均不代表人工确认。
 
+列表有 `solution_review` 时，先按处理人、等待时长和提示告诉用户现在需要谁做什么。退回读 `return_reason`，重提读 `revision_note`，首次审核读 `decision_point` 或 `summary`。摘要可能截断。执行前用 `execution-review` 核对任务优先级与权限，修订方案前用 `proposal-status --include-document` 读取完整依据。
+
 用户授权安排跟进且具备权限时，使用常规项目令牌调用 `execution-follow-up`。同时携带刚读到的任务修订和跟进版本，明确跟进人、原因、下一步、带时区复查时间与恢复条件。跟进不改变任务状态或执行权限。写入超时或遇到冲突先回读，禁止直接换成新版本覆盖他人的处理。人工跟进、结束跟进和审批保留给网页登录的实际用户。只在有新决策、证据变化或需要人处理时反馈，避免把工作台、历史事件和原始日志复制到评论。字段及示例见[执行接口](references/execution-api.md)。
 
 ### 核对交付证据

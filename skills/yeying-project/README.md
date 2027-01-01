@@ -70,6 +70,8 @@ python3 scripts/project_api.py projects
 
 Run `execution-inbox --project-id 8 --filter auto` with regular project credentials to see your task queue. Use `execution-review --task-id 123` for a single read of the current target, evidence, gates, execution report, next step and budget. It defaults to the restricted agent credentials. Use `--profile project` to explicitly select regular credentials.
 
+The optional `solution_review` object shows the current action, owners, waiting start and a short preview. Use `proposal-status --include-document` to read the complete proposal and any return reason before revising it.
+
 With the appropriate project or task role, `execution-follow-up` can set one assignment using both the task revision and follow-up version. Include the owner, reason, next action, a time with an explicit offset, and the condition for resuming. Re-read on conflict or uncertain delivery. Approvals, changes to human-authored assignments and resolution require a signed-in person. See the [execution contract](references/execution-api.md) for examples.
 
 After linking a PR, re-read the review for the new revision, GitHub queue state, required Tester suite and evidence counts. When `review.permissions.sync_github` is true for the regular profile, `execution-sync --task-id 123 --revision 6` queues a check for the reviewed revision. Re-read on conflicts.

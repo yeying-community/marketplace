@@ -75,6 +75,8 @@ python3 scripts/project_api.py projects
 
 `execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。`execution-review --task-id 123` 只发一次读取请求，返回当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。
 
+`solution_review` 显示方案待办、处理人、等待起点和简短意见。完整退回理由和原文通过 `proposal-status --include-document` 读取。
+
 有权限的常规令牌可用 `execution-follow-up` 指派跟进，传入任务修订、跟进版本、跟进人、原因、下一步、复查时间与恢复条件。只记录待办。实际审批、修改人工跟进和结束跟进都在网页处理。版本冲突时先回读，参数见[执行接口](references/execution-api.md)。
 
 关联 PR 后重新读取审核摘要，核对新修订、GitHub 核验进度、Tester 必测套件和证据统计。常规令牌读取的 `review.permissions.sync_github` 为真时，可用 `execution-sync --task-id 123 --revision 6` 按当前修订请求重查。遇到冲突先回读。

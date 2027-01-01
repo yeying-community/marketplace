@@ -145,6 +145,11 @@ def inbox_view(data: Any, project_id: int) -> dict:
         if type(task.get("project_id")) is not int or task["project_id"] != project_id:
             raise ReviewError("工作台返回了其他项目的任务")
         row["task"] = task
+        if item.get("solution_review") is not None:
+            row["solution_review"] = _fields(item["solution_review"], (
+                "status", "revision", "action", "owner_ids", "waiting_since", "proposal_id",
+                "proposal_version", "summary", "decision_point", "revision_note", "return_reason",
+            ))
         row.update(_fields(item.get("automation"), ("revision", "risk_level", "paused", "follow_up_version")))
         row["follow_up"] = _follow_up(item.get("follow_up"))
         row["run"] = None if item.get("run") is None else _fields(item["run"], ("id", "status"))

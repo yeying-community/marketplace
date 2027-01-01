@@ -159,6 +159,21 @@ class ProjectReviewTest(unittest.TestCase):
         response["items"][0]["task"]["project_id"] = 4
         self.invoke(args, response, False)
 
+    def test_inbox_shows_the_solution_action_without_approval_inputs_or_raw_snapshot(self):
+        card = {"status": "rejected", "revision": 5, "action": "revise", "owner_ids": [12],
+                "waiting_since": "2027-01-01T12:00:00Z", "proposal_id": 7, "proposal_version": "a"*16,
+                "summary": "先灰度", "return_reason": "需要明确回退条件"}
+        row = {"task": {"id": 6, "project_id": 3}, "automation": {"revision": 4},
+               "solution_review": {**card, "document": "private-value", "proposal_sha256": "private-value"}}
+        args = ["execution-inbox", "--project-id", "3"]
+        _, result = self.invoke(args, {"items": [row]})
+        self.assertEqual(result["items"][0]["solution_review"], card)
+        row["solution_review"] = None
+        _, result = self.invoke(args, {"items": [row]})
+        self.assertNotIn("solution_review", result["items"][0])
+        row["solution_review"] = "invalid"
+        self.invoke(args, {"items": [row]}, False)
+
     def test_compact_review_shows_structured_binding_without_inline_document(self):
         response = self.snapshot()
         gate = response["review"]["gates"]["solution"]

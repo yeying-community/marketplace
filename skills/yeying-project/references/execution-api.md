@@ -23,6 +23,8 @@ python3 scripts/project_api.py execution-review --task-id 123 --profile project
 
 工作台的 `needs_proposal` 标记待发起的方案。审核摘要提供 `proposal_mode`、`proposal_id`、`proposal_version` 和 `proposal_sha256`，不展开正文。常规项目凭据可以通过[生命周期命令](lifecycle.md)单独回读原文。
 
+待提交、待审和退回的方案可带 `solution_review`，旧服务、无方案关卡或已批准时省略。使用 `action` 和 `owner_ids` 区分提交、审核、修订、改派或处理暂停和阻塞。`waiting_since` 表示该关卡的等待起点，退回后以决定时间为准。首个问题 `decision_point` 与修订说明 `revision_note` 各最多 160 字，建议 `summary` 与退回原因 `return_reason` 各最多 240 字。关卡 `revision` 独立于任务修订，列表不返回完整摘要值或原文。实际行动先核对单任务的 `next_step` 和权限。
+
 `execution-review` 只发一次 GET。默认 `[agent]`，也可明确选择 `[project]`，鉴权失败不会换用更高权限重试。核对 `review.revision`、`head_sha`、`risk`、`acceptance`、`gates`、`missing`、`evidence` 和 `next_step`。遇到 `needs_reassignment` 时将改派建议交给负责人，失去权限的原确认人或跟进人无法继续处理。Agent 的 `report` 只反映本修订执行情况。预算的 `request_blockers` 约束新运行，最终验收以服务端的关卡和证据校验为准。所有 AK/SK 都不能代表人工审批。
 
 ## 核对交付和重查 GitHub
