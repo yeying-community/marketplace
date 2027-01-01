@@ -81,6 +81,7 @@ python3 scripts/project_lifecycle.py create --project-id 8 --name "实现某功�
 python3 scripts/project_lifecycle.py bind --project-id 8 --task-id 123 --workdir /path/to/repository --source-tool codex --model "<model-id>"
 python3 scripts/project_lifecycle.py record --state /path/to/repository/.project/lifecycle-123.json --kind analysis --file /tmp/analysis.json
 python3 scripts/project_lifecycle.py record --state /path/to/repository/.project/lifecycle-123.json --kind solution --file /tmp/solution.json --publish
+python3 scripts/project_lifecycle.py proposal-status --state /path/to/repository/.project/lifecycle-123.json
 python3 scripts/project_lifecycle.py approve --state /path/to/repository/.project/lifecycle-123.json
 # After the independent design PR merges, run from each affected checkout
 python3 scripts/project_lifecycle.py design-pr --state /path/to/repository/.project/lifecycle-123.json --number 42 --publish
@@ -169,6 +170,12 @@ python3 scripts/project_api.py file-move --ids 18 --pid 17
 ```
 
 All successful commands print JSON to stdout. Failures print a concise error to stderr and return a nonzero exit code.
+
+## Structured solution review
+
+Start with [the public proposal example](references/solution.json). Describe what the reviewer must decide, the recommendation, scope, flow, risks, rollback, time, cost, acceptance criteria, tests and repository design scope. Publish with `record --kind solution --publish` using the regular Project profile. It submits the version to the solution gate and checks the stored document. Never post a duplicate solution to chat or call the decision endpoint. A missing endpoint requires a Project upgrade.
+
+Read `proposal-status` when resuming. If rejected, address the feedback, add `revision_note` and publish the revised document. Read the reviewed version with `--include-document` before using `--base-revision` from another workspace. If approved, use `approve` to verify the live decision before creating design PRs. Never ask a reviewer to copy a version marker. See [lifecycle details](references/lifecycle.md).
 
 ## Task Workflow
 

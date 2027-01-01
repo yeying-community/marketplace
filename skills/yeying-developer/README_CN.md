@@ -99,7 +99,7 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
   --file /tmp/solution.json --publish
 ```
 
-方案使用 [design_scope 示例](references/development-workflow.md) 列出所有受影响仓库。负责人在 Project 方案评审依据中保留发布时的 `solution:<版本>`，修改方案后重新评审。`approve` 仅读取人工决定。
+方案使用 [design_scope 示例](references/development-workflow.md) 列出所有受影响仓库。Project 自动关联审核人看到的方案版本。用 `proposal-status` 读取意见，退回后修改方案并填写 `revision_note` 重新评审。`approve` 仅读取人工决定。
 
 ### 独立设计文档 PR
 

@@ -19,6 +19,7 @@ FOLLOW_UP_FIELDS = (
 GATE_FIELDS = (
     "revision", "reviewer_id", "status", "blocker", "waiting_since", "can_approve",
     "can_reject", "needs_reassignment", "decided_by", "decided_at", "evidence",
+    "proposal_mode", "proposal_id", "proposal_version", "proposal_sha256",
 )
 METRICS = ("runtime_seconds", "runs", "total_tokens", "cost_microusd")
 GITHUB_SYNC_FIELDS = ("state", "attempts", "max_attempts", "last_attempt_at", "next_at", "failure_code", "hold")
@@ -138,7 +139,7 @@ def inbox_view(data: Any, project_id: int) -> dict:
     result = _fields(data, ("server_time", "filter", "page", "last_page", "total"))
     result["items"] = []
     for item in data["items"]:
-        row = _fields(item, ("state", "reviews", "rejected", "reviewer_left", "failed_evidence",
+        row = _fields(item, ("state", "reviews", "rejected", "reviewer_left", "failed_evidence", "needs_proposal",
                              "review_at", "waiting_since", "overdue", "waiting_reason", "expired"))
         task = _fields(item.get("task"), ("id", "name", "project_id"))
         if type(task.get("project_id")) is not int or task["project_id"] != project_id:

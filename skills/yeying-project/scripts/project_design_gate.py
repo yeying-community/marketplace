@@ -19,9 +19,12 @@ def require(ok: Any, message: str) -> None:
         raise ProjectApiError(message)
 
 
+def canonical(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def digest(data: Any) -> str:
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(canonical(data).encode()).hexdigest()
 
 
 def positive(value: Any) -> bool:
@@ -90,7 +93,7 @@ def validate_design(data: dict, scope: dict) -> None:
             set(scope["required_checks"]) <= set(checks), f"{repo} 缺少适用检查")
 
 
-def project_context(state: dict, config: dict) -> tuple[dict, dict, list]:
+def project_context(state: dict, config: dict, *, discussion: bool = True) -> tuple[dict, dict, list]:
     """Only an explicit null review denotes an ordinary Project task."""
     tid = state["task_id"]
     def read(path: str, **extra):
@@ -124,7 +127,7 @@ def project_context(state: dict, config: dict) -> tuple[dict, dict, list]:
                "revision": revision, "repository": (review or {}).get("repository"),
                "content_sha256": digest([task["name"], content["id"], content["created_at"], content["content"]])}
     messages = []
-    if task.get("dialog_id"):
+    if discussion and task.get("dialog_id"):
         page = request_api(config, "GET", "/api/dialog/msg/list", {"dialog_id": task["dialog_id"], "take": 100})
         messages = [m for m in page["list"] if not m.get("deleted_at") and m.get("dialog_id") == task["dialog_id"]]
     return binding, gates.get("solution") or {}, messages
@@ -141,13 +144,54 @@ def solution_text(data: dict) -> str:
     return "\n".join(lines)
 
 
-def approval_snapshot(state: dict, config: dict, solution: dict, text: str) -> tuple[dict, list]:
-    binding, gate, messages = project_context(state, config)
+def read_proposal(state: dict, config: dict, gate: dict) -> dict:
+    """Check the immutable document and live decision together, even after a reviewer change."""
+    proposal_id = gate.get("proposal_id")
+    sha = gate.get("proposal_sha256")
+    ref = gate.get("proposal_snapshot") or {}
+    require(positive(proposal_id) and positive(gate.get("revision")) and positive(gate.get("reviewer_id"))
+            and gate.get("proposal_mode") == "structured" and gate.get("status") in ("pending", "approved", "rejected")
+            and isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)
+            and ref.get("source") == "structured" and ref.get("schema_version") == 2
+            and ref.get("sha256") == sha and ref.get("proposal_id") == proposal_id
+            and ref.get("proposal_version") == gate.get("proposal_version") == sha[:16],
+            "Project 缺少当前结构化方案引用")
+    if gate["status"] != "pending":
+        require(positive(gate.get("decided_by")) and isinstance(gate.get("decided_at"), str)
+                and gate["decided_at"] and isinstance(gate.get("evidence"), str) and gate["evidence"].strip(),
+                "Project 方案决定不完整")
+    detail = request_api(config, "GET", "/api/project/gates/proposal",
+                         {"task_id": state["task_id"], "proposal_id": proposal_id})
+    document = detail.get("document") or {}
+    live = detail.get("current_gate") or {}
+    require(detail.get("task_id") == state["task_id"] and detail.get("project_id") == state["project_id"]
+            and detail.get("proposal_id") == proposal_id and detail.get("sha256") == sha
+            and detail.get("schema_version") == document.get("schema_version") == 2
+            and detail.get("source") == "structured" and detail.get("proposal_version") == sha[:16]
+            and digest(document) == sha and positive(detail.get("submitted_revision"))
+            and ref.get("submitted_revision") == detail["submitted_revision"] <= gate["revision"]
+            and all(live.get(k) == gate.get(k) for k in (
+                "revision", "reviewer_id", "status", "proposal_id", "proposal_sha256", "proposal_snapshot",
+                "decided_by", "decided_at", "evidence")), "Project 方案原文或决定已变化，请重新读取")
+    return document
+
+
+def approval_snapshot(state: dict, config: dict, solution: dict, text: str, *, discussion: bool = False) -> tuple[dict, list]:
+    structured = solution["data"].get("schema_version") == 2 or "proposal_id" in solution
+    binding, gate, messages = project_context(state, config, discussion=discussion or not structured)
     require(solution["data"].get("task_binding") == binding, "方案未绑定当前 Project 任务版本，请重新提交评审")
     require(gate.get("status") == "approved" and positive(gate.get("revision")) and
             positive(gate.get("decided_by")) and gate.get("decided_at") and
             not gate.get("needs_reassignment") and not gate.get("blocker"), "Project 人工方案评审未通过或已失效")
     code = digest(solution["data"])
+    if structured or gate.get("proposal_mode") == "structured" or gate.get("proposal_id"):
+        require(structured and positive(solution.get("proposal_id")) and solution["proposal_id"] == gate.get("proposal_id")
+                and solution.get("sha256") == code == gate.get("proposal_sha256"), "Project 审批与本地方案版本不符")
+        document = read_proposal(state, config, gate)
+        require(document == solution["data"] and gate["revision"] > gate["proposal_snapshot"]["submitted_revision"],
+                "Project 人工决定未绑定本轮原文")
+        return {"solution_sha256": code, "proposal_id": solution["proposal_id"], "gate_revision": gate["revision"],
+                "decided_by": gate["decided_by"], "decided_at": gate["decided_at"], "task_binding": binding}, messages
     versions = re.findall(r"\bsolution:([0-9a-f]{16})\b", str(gate.get("evidence") or ""))
     require(solution.get("sha256") == code and versions == [code[:16]],
             "Project 人工评审未引用当前方案版本")

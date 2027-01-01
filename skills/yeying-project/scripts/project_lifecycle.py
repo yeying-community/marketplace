@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import project_design_gate as gate
+import project_proposal
 from project_agent_context import (
     add_agent_arguments,
     build_agent_context,
@@ -301,10 +302,11 @@ def check_feature(state: dict, data: dict) -> None:
                  f"{repo} 功能 PR 必须对应验证通过的提交")
 
 
-def current_approval(state: dict, config: dict) -> tuple[dict, list]:
+def current_approval(state: dict, config: dict, *, discussion: bool = False) -> tuple[dict, list]:
     scope = approved_scope(state)
     solution = record_for(state, "solution")
-    approval, messages = gate.approval_snapshot(state, config, solution, render_record_comment(state, solution))
+    legacy_text = "" if solution["data"].get("schema_version") == 2 else render_record_comment(state, solution)
+    approval, messages = gate.approval_snapshot(state, config, solution, legacy_text, discussion=discussion)
     repository = approval["task_binding"]["repository"]
     gate.require(not repository or repository in scope, "Project 指定的仓库不在方案中")
     return approval, messages
@@ -330,7 +332,7 @@ def same_design(recorded: dict, current: dict) -> bool:
 
 
 def design_snapshot(state: dict, config: dict) -> tuple[dict, dict]:
-    approval, messages = current_approval(state, config)
+    approval, messages = current_approval(state, config, discussion=True)
     ids = {}
     for repo, scope in approved_scope(state).items():
         record = record_for(state, "design_pull_request", repo)
@@ -472,9 +474,10 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
         return f"**验证结果** {result}" + (f"。{summary}" if summary else "")
     if kind == "design_pull_request":
         approval = data["approval"]
+        reference = approval.get("proposal_id") or approval.get("solution_message_id")
         return (f"**设计 PR** {data['repository']} [#{data['number']}]({data['url']}) · main · 已合并\n\n"
                 f"- head `{data['commit_sha']}` · CI {data['ci_status']} · review {data['review_status']}\n"
-                f"- 方案 #{approval['solution_message_id']} · 关卡修订 {approval['gate_revision']}\n"
+                f"- 方案 #{reference} · 关卡修订 {approval['gate_revision']}\n"
                 f"- 文档 {', '.join(data['document_paths'])}\n"
                 f"- 核验 {data['checked_at']} · {', '.join(data['checks'])}\n"
                 + " ".join(f"[检查 {i}]({url})" for i, url in enumerate(data["check_urls"], 1)))
@@ -504,6 +507,8 @@ def record_summary(kind: str, data: dict[str, Any]) -> str:
 
 
 def publish_record(state: dict[str, Any], record: dict[str, Any], config_path: str | Path | None = None) -> bool:
+    gate.require(record["kind"] != "solution" or record["data"].get("schema_version") != 2,
+                 "结构化方案只能通过方案评审接口提交")
     api = load_config(config_path)
     dialog_id = ensure_task_dialog_id(api, int(state["task_id"]))
     messages = request_api(api, "GET", "/api/dialog/msg/list", {"dialog_id": dialog_id, "take": 100})
@@ -556,7 +561,8 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--state", type=Path, required=True)
     record.add_argument("--kind", choices=RECORD_KINDS, required=True)
     record.add_argument("--file", type=Path, required=True, help="包含 JSON 对象的 UTF-8 文件")
-    record.add_argument("--publish", action="store_true", help="将该产物发布到 Project 任务讨论")
+    record.add_argument("--publish", action="store_true", help="方案直接发起评审，其他产物发布到任务讨论")
+    record.add_argument("--base-revision", type=int, help="跨工作区修订时填写已核对的方案关卡修订号")
     record.add_argument("--config", help="Project TOML 配置文件")
     add_agent_arguments(record, include_source_tool=True)
 
@@ -573,11 +579,16 @@ def build_parser() -> argparse.ArgumentParser:
     design.add_argument("--config")
     design.add_argument("--publish", action="store_true")
 
+    status = sub.add_parser("proposal-status", help="只读回查方案版本、人工意见和下一步")
+    status.add_argument("--state", type=Path, required=True)
+    status.add_argument("--config")
+    status.add_argument("--include-document", action="store_true", help="同时输出核对过的本轮方案原文")
+
     approve = sub.add_parser("approve", help="只读核验 Project 人工关卡并缓存引用")
     approve.add_argument("--config")
     approve.add_argument("--state", type=Path, required=True)
     approve.add_argument("--by", help="可选，核对实际决策人 ID")
-    approve.add_argument("--reference", help="可选，核对方案评论 ID")
+    approve.add_argument("--reference", help="可选，核对方案 ID 或旧版方案评论 ID")
 
     stage = sub.add_parser("advance", help="通过门禁推进一个生命周期阶段")
     stage.add_argument("--state", type=Path, required=True)
@@ -625,15 +636,22 @@ def main() -> int:
             payload = load_record(args.file)
             if args.kind == "design_pull_request":
                 raise ProjectApiError("请使用 design-pr 从 GitHub 采集，不接受本地文件")
-            if args.kind == "solution" and args.publish:
-                gate.scope_by_repo(payload.get("design_scope"))
-                payload["task_binding"] = gate.project_context(state, load_config(args.config))[0]
+            publishing_solution = args.kind == "solution" and args.publish
+            gate.require(publishing_solution or args.base_revision is None, "--base-revision 仅适用于发布方案")
+            if publishing_solution:
+                config = load_config(args.config)
+                binding, current, _ = gate.project_context(state, config, discussion=False)
+                previous = record_for(state, "solution")
+                payload.update(schema_version=2, task_binding=binding)
             payload["agent"] = current_agent
             record = add_record(state, args.kind, payload, args.file)
-            if args.publish:
+            receipt = {}
+            if publishing_solution:
+                receipt = project_proposal.submit(state, config, record, current, previous, args.base_revision)
+            elif args.publish:
                 record["published"] = publish_record(state, record, args.config)
             write_json(args.state, state)
-            result = {"kind": record["kind"], "sha256": record["sha256"], "published": bool(record.get("published"))}
+            result = {"kind": record["kind"], "sha256": record["sha256"], "published": bool(record.get("published")), **receipt}
         elif args.command == "archive-link":
             state = load_state(args.state)
             merge_state_agent_context(state, context_from_args(args))
@@ -652,18 +670,23 @@ def main() -> int:
                 # A lost POST response must not generate a new timestamp and duplicate the comment.
                 write_json(args.state, state)
                 publish_record(state, record, args.config)
-                approval, messages = current_approval(state, config)
+                approval, messages = current_approval(state, config, discussion=True)
                 gate.require(approval == record["data"]["approval"] and any(
                     m["msg"].get("text") == render_record_comment(state, record) for m in messages),
                     "无法回读已发布的设计 PR 或 Project 审批已变化")
                 record["published"] = True
             write_json(args.state, state)
             result = record["data"]
+        elif args.command == "proposal-status":
+            state = load_state(args.state)
+            result = project_proposal.status(state, load_config(args.config), record_for(state, "solution"),
+                                             args.include_document)
         elif args.command == "approve":
             state = load_state(args.state)
             approval, _ = current_approval(state, load_config(args.config))
             gate.require(not args.by or args.by == str(approval["decided_by"]), "决策人不匹配")
-            gate.require(not args.reference or args.reference == str(approval["solution_message_id"]), "方案引用不匹配")
+            reference = approval.get("proposal_id") or approval.get("solution_message_id")
+            gate.require(not args.reference or args.reference == str(reference), "方案引用不匹配")
             state["approval"] = approval
             state["updated_at"] = now()
             write_json(args.state, state)

@@ -67,6 +67,10 @@ python3 scripts/project_api.py projects
 
 需要监督本机已获准的命令时，使用执行接口中记录的 `project_execution_supervisor.py`，命令仍在本地执行。任务暂停、修订变化、到达单调截止、用量失效或控制面持续不可用时，它会停止自己创建的进程 session，并保留停止回执。重启先清理旧进程，不会自动重跑命令。
 
+## 结构化方案评审
+
+先升级 Project 服务和网页，参考[示例方案](references/solution.json)填写待决定事项、流程步骤、范围、风险、成本与验收。运行 `project_lifecycle.py record --kind solution --publish` 直接提交评审。用 `proposal-status` 查看退回理由，修订时补上 `revision_note`。真人作出决定后，用 `approve` 核实服务端批准的确切版本。详见[生命周期](references/lifecycle.md)。
+
 ## 读取审核摘要和安排跟进
 
 `execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。`execution-review --task-id 123` 只发一次读取请求，返回当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。

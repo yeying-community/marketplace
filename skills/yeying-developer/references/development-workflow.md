@@ -51,6 +51,13 @@ Create local JSON records that match the lifecycle contract. The solution record
 ```json
 {
   "summary": "Short problem and recommendation",
+  "background": "Explain the observed problem",
+  "decision_points": ["Which tradeoff needs approval?"],
+  "flow": ["Read the input", "Validate", "Show the result"],
+  "change_scope": ["User-facing settings"],
+  "risks": ["Compatibility with older clients"],
+  "estimated_time": "2 hours",
+  "estimated_cost": "USD 3",
   "design_scope": [{
     "repository": "yeying-community/example",
     "document_paths": ["docs/feature-design.md"],
@@ -88,7 +95,7 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
   --file /tmp/solution.json --publish
 ```
 
-End the turn while approval is pending. On a later turn, reread the task discussion and record the approval reference. A revised solution gets a new record and a new approval. Do not replace the historical record.
+Check `project_lifecycle.py proposal-status --state .project/lifecycle-123.json` before resuming. Wait while human approval is pending. If rejected, address the returned evidence, add `revision_note`, and resubmit. The [complete example](../../yeying-project/references/solution.json) illustrates the required public fields. The server preserves earlier versions.
 
 ## Independent design PRs
 

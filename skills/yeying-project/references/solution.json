@@ -1,0 +1,38 @@
+{
+  "summary": "给首次使用钱包的用户提供明确的账号绑定入口",
+  "background": "首次授权后用户停留在登录页，没有下一步指引。",
+  "decision_points": ["是否允许首次授权后引导用户绑定已有账号？"],
+  "recommendation": "验证钱包身份后检查账号绑定，缺少绑定时展示绑定入口。",
+  "flow": ["验证身份", "检查绑定", "必要时引导绑定", "进入首页"],
+  "change_scope": ["登录页", "账号绑定接口"],
+  "options": [
+    {"name": "明确引导", "tradeoffs": "增加一步身份核对"},
+    {"name": "人工处理", "tradeoffs": "改动少，等待时间长"}
+  ],
+  "comparison": [
+    {"option": "明确引导", "reason": "用户可以当场完成操作"},
+    {"option": "人工处理", "reason": "需要管理员介入"}
+  ],
+  "risks": ["误绑定其他账号，需再次核对账号归属"],
+  "estimated_time": "开发 2 小时，验证 30 分钟",
+  "estimated_cost": "模型费用估计 3 美元",
+  "acceptance_criteria": [
+    {"id": "AC-001", "description": "已绑定用户仍能直接进入首页"},
+    {"id": "AC-002", "description": "未绑定用户看到可操作的绑定入口，取消后可重试"}
+  ],
+  "test_plan": [
+    {"id": "T-001", "kind": "integration", "acceptance_criteria": ["AC-001", "AC-002"], "location": "tests/login", "expected": "两种绑定状态分别进入首页和引导页"}
+  ],
+  "design_scope": [
+    {
+      "repository": "yeying-community/example",
+      "document_paths": ["docs/login.md"],
+      "index_paths": ["docs/README.md"],
+      "required_checks": ["upstream/github-actions/test"],
+      "review_required": true
+    }
+  ],
+  "documentation_impact": "更新登录说明和错误处理",
+  "rollout": "先向内部成员开放",
+  "rollback": "关闭引导开关，保留已绑定用户的原有登录流程。"
+}

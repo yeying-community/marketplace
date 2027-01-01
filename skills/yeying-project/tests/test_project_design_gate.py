@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import project_design_gate as gate
 import project_lifecycle as lifecycle
+import project_proposal as proposal
 
 REPO = "org/app"
 DOC = "docs/plan.md"
@@ -19,6 +20,16 @@ DOC = "docs/plan.md"
 def scope(repo=REPO):
     return {"repository": repo, "document_paths": [DOC], "index_paths": ["docs/index.md"],
             "required_checks": ["upstream/github-actions/test"], "review_required": True}
+
+
+def document():
+    return {"summary": "分批发布", "background": "控制风险", "recommendation": "先灰度", "options": ["A", "B"],
+            "flow": ["灰度", "观察", "放量"], "estimated_time": "2 小时", "estimated_cost": "约 3 美元",
+            "change_scope": ["登录页"], "risks": ["兼容旧账号"], "rollback": "切换到老版本",
+            "comparison": [{"option": "A", "reason": "风险低"}, {"option": "B", "reason": "上线快"}],
+            "design_scope": [scope()], "acceptance_criteria": [{"id": "AC-1", "description": "可登录"}],
+            "test_plan": [{"id": "TEST-1", "kind": "unit", "acceptance_criteria": ["AC-1"],
+                           "location": "login.test", "expected": "通过"}]}
 
 
 class DesignGateTests(unittest.TestCase):
@@ -32,6 +43,7 @@ class DesignGateTests(unittest.TestCase):
         self.content = {"task_id": 2, "project_id": 1, "content": "goal", "id": 5, "created_at": "2026-01-01"}
         self.execution = {"review": None}
         self.messages = []
+        self.documents = {}
         self.patch(gate, "request_api", side_effect=self.project)
         self.patch(lifecycle, "load_config", return_value={})
         self.gh = self.patch(gate, "github_client").return_value
@@ -62,9 +74,35 @@ class DesignGateTests(unittest.TestCase):
 
     def project(self, config, method, path, params):
         self.assertEqual(method, "GET")
+        if path == "/api/project/gates/proposal":
+            return {**copy.deepcopy(self.approval["proposal_snapshot"]), "task_id": 2, "project_id": 1,
+                    "document": copy.deepcopy(self.documents[params["proposal_id"]]), "current_gate": copy.deepcopy(self.approval)}
         return copy.deepcopy({"/api/project/task/one": self.task, "/api/project/task/content": self.content,
                               "/api/project/execution/one": self.execution,
                               "/api/dialog/msg/list": {"list": self.messages}}[path])
+
+    def submit(self, config, method, path, params):
+        self.assertEqual((method, path), ("POST", "/api/project/gates/submit"))
+        self.assertEqual(set(params), {"task_id", "revision", "document", "sha256"})
+        self.assertEqual(params["revision"], self.approval["revision"])
+        doc = json.loads(params["document"])
+        self.assertEqual(params["document"], gate.canonical(doc))
+        sha = gate.digest(doc)
+        self.assertEqual(params["sha256"], sha)
+        if sha == self.approval.get("proposal_sha256"):
+            return {"created": False, "gate": copy.deepcopy(self.approval)}
+        pid = 101 + len(self.documents)
+        self.documents[pid] = doc
+        ref = {"source": "structured", "schema_version": 2, "proposal_id": pid, "sha256": sha,
+               "proposal_version": sha[:16], "submitted_revision": params["revision"] + 1}
+        self.approval.update(status="pending", revision=params["revision"] + 1, decided_at=None, decided_by=None,
+                             evidence="", proposal_id=pid, proposal_sha256=sha, proposal_mode="structured",
+                             proposal_version=sha[:16], proposal_snapshot=ref)
+        return {"created": True, "gate": copy.deepcopy(self.approval)}
+
+    def decision(self, result="approved", evidence="已核对风险"):
+        self.approval.update(status=result, decided_at="2027-01-01 12:00:00", decided_by=3,
+                             revision=self.approval["revision"] + 1, evidence=evidence)
 
     def record(self, kind, data):
         return lifecycle.add_record(self.state, kind, data, Path("fixture.json"))
@@ -196,8 +234,8 @@ class DesignGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
             payload = Path(tmp) / "solution.json"
-            data = dict(lifecycle.record_for(self.state, "solution")["data"])
-            data["summary"] = "New solution"
+            self.approval.update(status="pending", revision=3, decided_by=None, decided_at=None, evidence="")
+            data = document()
             payload.write_text(json.dumps(data))
             lifecycle.write_json(path, self.state)
 
@@ -214,13 +252,14 @@ class DesignGateTests(unittest.TestCase):
                     return lifecycle.main()
 
             self.patch(lifecycle, "request_api", side_effect=api)
+            self.patch(proposal, "request_api", side_effect=self.submit)
             self.patch(lifecycle, "ensure_task_dialog_id", return_value=4)
             self.assertEqual(run("record", "--kind", "solution", "--file", str(payload), "--publish"), 0)
             self.assertIsNone(lifecycle.record_for(lifecycle.load_state(path), "design_pull_request"))
             self.assertEqual(run("approve", "--by", "3", "--reference", "3"), 1)
-            self.approval["evidence"] = self.messages[-1]["msg"]["text"].split("`solution:")[1].split("`")[0]
-            self.approval["evidence"] = "solution:" + self.approval["evidence"]
-            self.assertEqual(run("approve"), 0)
+            self.assertEqual(len(self.messages), 2)
+            self.decision()
+            self.assertEqual(run("approve", "--by", "3", "--reference", "101"), 0)
             self.assertEqual(run("advance", "--to", "implementation"), 1)
             self.assertEqual(run("design-pr", "--number", "7", "--publish"), 0)
             count = len(self.messages)
@@ -244,3 +283,104 @@ class DesignGateTests(unittest.TestCase):
         lifecycle.advance(self.state, "implementation")
         self.assertIsNone(lifecycle.record_for(self.state, "verification"))
         self.assertIn(previous, self.state["previous_records"])
+
+    def structured(self, change=None, previous=None, base_revision=None):
+        if not self.documents:
+            self.approval.update(status="pending", revision=3, decided_by=None, decided_at=None, evidence="")
+        binding, current, _ = gate.project_context(self.state, {}, discussion=False)
+        data = dict(document(), task_binding=binding, agent={"source_tool": "codex", "models": []}, schema_version=2)
+        data.update(change or {})
+        record = self.record("solution", data)
+        with mock.patch.object(proposal, "request_api", side_effect=self.submit):
+            receipt = proposal.submit(self.state, {}, record, current, previous, base_revision)
+        return record, receipt
+
+    def test_rejection_must_be_answered_and_retry_cannot_reopen_a_decision(self):
+        first, receipt = self.structured()
+        self.assertTrue(receipt["created"])
+        self.assertEqual(receipt["status"], "pending")
+        self.assertEqual(proposal.status(self.state, {}, first)["next_step"], "wait_for_review")
+        self.decision("rejected", "请说明停止条件")
+        feedback = proposal.status(self.state, {}, first)
+        self.assertNotIn("document", feedback)
+        self.assertTrue(feedback["matches_local"])
+        self.assertEqual(feedback["next_step"], "revise")
+        self.assertEqual(feedback["evidence"], "请说明停止条件")
+        _, retry = self.structured(previous=first)
+        self.assertFalse(retry["created"])
+        self.assertEqual(retry["status"], "rejected")
+        with self.assertRaisesRegex(gate.ProjectApiError, "revision_note"):
+            self.structured({"rollback": "新条件"}, first)
+        change = {"rollback": "错误率超限时回滚", "revision_note": "已给出停止条件"}
+        second, receipt = self.structured(change, first)
+        self.assertNotEqual(first["proposal_id"], second["proposal_id"])
+        self.assertEqual(receipt["revision"], 6)
+        self.decision()
+        result = proposal.status(self.state, {}, second, include_document=True)
+        self.assertEqual(result["document"]["rollback"], change["rollback"])
+        self.assertEqual(result["next_step"], "verify_approval")
+        self.assertEqual(proposal.status(self.state, {}, first)["next_step"], "check_version")
+        self.assertEqual(len(self.documents), 2)
+
+    def test_structured_approval_is_independent_of_chat_and_checks_every_remote_fact(self):
+        record, _ = self.structured()
+        self.decision()
+        gate.request_api.reset_mock()
+        approved, _ = lifecycle.current_approval(self.state, {})
+        self.assertEqual(approved["proposal_id"], 101)
+        self.assertNotIn("solution_message_id", approved)
+        self.assertNotIn("/api/dialog/msg/list", [call.args[2] for call in gate.request_api.call_args_list])
+        self.assertEqual(approved["solution_sha256"], record["sha256"])
+        with mock.patch.dict(self.documents[101], rollback="不同正文"):
+            with self.assertRaises(gate.ProjectApiError):
+                lifecycle.current_approval(self.state, {})
+        for change in ({"proposal_id": 777}, {"proposal_sha256": "0"*64}, {"status": "rejected"},
+                       {"proposal_snapshot": None}, {"decided_by": 0}, {"revision": 4}, {"blocker": "proposal"}):
+            with self.subTest(change=change), mock.patch.dict(self.approval, change):
+                with self.assertRaises(gate.ProjectApiError):
+                    lifecycle.current_approval(self.state, {})
+        # A newly approved message with a matching marker cannot replace a structured reference.
+        with mock.patch.dict(self.approval, {"proposal_id": None, "proposal_mode": None,
+                                            "evidence": "solution:" + record["sha256"][:16]}):
+            with self.assertRaises(gate.ProjectApiError):
+                lifecycle.current_approval(self.state, {})
+        with mock.patch.dict(self.content, content="任务新版本"):
+            with self.assertRaises(gate.ProjectApiError):
+                lifecycle.current_approval(self.state, {})
+        for change in ({"current_gate": None}, {"task_id": 3}, {"project_id": 5}, {"source": "task_description"}):
+            detail = self.project({}, "GET", "/api/project/gates/proposal", {"proposal_id": 101})
+            with self.subTest(change=change), mock.patch.object(gate, "request_api", return_value={**detail, **change}):
+                with self.assertRaises(gate.ProjectApiError):
+                    gate.read_proposal(self.state, {}, self.approval)
+
+    def test_stale_or_incomplete_revisions_stop_without_overwriting_another_workspace(self):
+        current, _ = self.structured()
+        with self.assertRaisesRegex(gate.ProjectApiError, "base-revision"):
+            self.structured({"rollback": "另一个改动"})
+        with self.assertRaisesRegex(gate.ProjectApiError, "关卡已更新"):
+            self.structured({"rollback": "另一个改动"}, base_revision=3)
+        _, receipt = self.structured({"rollback": "另一个改动"}, base_revision=4)
+        self.assertEqual(receipt["revision"], 5)
+        self.decision()
+        with self.assertRaisesRegex(gate.ProjectApiError, "方案已通过"):
+            self.structured({"risks": ["其他风险"]}, current)
+        for change in ({"risks": []}, {"flow": ["only"]}, {"secret": "local"}, {"document_url": "javascript:alert(1)"},
+                       {"estimated_time": None}, {"change_scope": ["a"*1000]*100}):
+            with self.subTest(change=change), self.assertRaises(gate.ProjectApiError):
+                proposal.validate(dict(current["data"], **change))
+
+    def test_unavailable_structured_endpoint_never_falls_back_to_chat_or_updates_the_file(self):
+        self.approval.update(status="pending", revision=3, decided_by=None, decided_at=None, evidence="")
+        with tempfile.TemporaryDirectory() as tmp:
+            path, payload = Path(tmp) / "state.json", Path(tmp) / "solution.json"
+            lifecycle.write_json(path, self.state)
+            payload.write_text(json.dumps(document()))
+            before = path.read_bytes()
+            argv = ["prog", "record", "--state", str(path), "--kind", "solution", "--file", str(payload), "--publish"]
+            with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print"), \
+                    mock.patch.object(proposal, "request_api", side_effect=gate.ProjectApiError("404")) as api, \
+                    mock.patch.object(lifecycle, "publish_record") as chat:
+                self.assertEqual(lifecycle.main(), 1)
+                api.assert_called_once()
+                chat.assert_not_called()
+                self.assertEqual(path.read_bytes(), before)

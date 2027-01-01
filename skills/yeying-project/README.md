@@ -52,6 +52,7 @@ python3 scripts/project_api.py projects
 
 ### Boundaries
 
+- Upgrade the Project API and web client before publishing a [structured solution](references/solution.json). Use `proposal-status` to read feedback, include `revision_note` when resubmitting, and use `approve` to verify the human decision against the stored version. See the [lifecycle](references/lifecycle.md).
 - Implementation starts only after solution approval is recorded in Project. Mark a task complete only after verification, PR details, and the execution archive are recorded.
 - Never put AK/SK in a repository, task comment, or execution archive. Do not claim to have captured hidden prompts or reasoning unavailable from the Agent host.
 - Put cross-product E2E cases in the shared `tester` repository. Configure `[tester].path` only when needed.

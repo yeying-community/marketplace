@@ -58,7 +58,7 @@ python3 scripts/project_lifecycle.py record --state .project/lifecycle-123.json 
 建议字段：
 
 - `analysis`：`understanding`、`in_scope`、`out_of_scope`、`evidence`、`constraints`、`risks`；
-- `solution`：`options`、`comparison`、`recommendation`、`acceptance_criteria`、`test_plan`；
+- `solution` 按[完整示例](solution.json)填写需求背景、建议、取舍、方案步骤、范围、风险、回滚、时间和费用、验收标准、测试映射及各仓库的设计范围。
 - `documentation`：`paths`、`status`、`updated`、`no_update_reason`、`cross_project_impact`；
 - `verification`：`commands`、`environment`、`passed`、`results`、`failures`；
 - `pull_request`：`repository`、`branch`、`commit_sha`、`url`、`number`、`state`、`ci`、`review`、`merged_at`；
@@ -66,7 +66,23 @@ python3 scripts/project_lifecycle.py record --state .project/lifecycle-123.json 
 
 申请审批时，在任务中写清推荐方案、具体验收条件及需要谁决定什么。涉及架构、API、权限、跨项目行为或后续维护约定时，按被改项目已有目录在 `docs/` 新建或更新方案。文档有远端版本后，通过 `document_url` 引用任务成员可访问的提交固定链接或 PR。审批时记录所审版本，实质性修订后重新确认。所有开发任务都需要独立设计 PR。
 
-记录默认保存在本地。需要成员行动、计划发生变化或有验收结果时才加 `--publish`。可用 `summary` 写一句面向成员的结论，`next_step` 写负责人及下一步。方案评论将验收标准逐条显示为 Markdown 列表，并展示执行工具和模型。交付时可在 PR 记录的 `summary` 中合并验证结果和剩余问题。结构化详情和被修订的历史记录随生命周期快照进入执行归档。
+记录默认保存在本地。方案的 `--publish` 直接提交评审，其他产物需要成员行动、计划变化或有验收结果时才发布到讨论。不要在项目任务中粘贴密钥、本机路径、执行日志或思考过程。正式方案对有权查看任务的成员可见。
+
+## 提交、退回和再次审核
+
+先升级 Project 服务和 Web 并完成方案表迁移。使用常规项目凭据，提交人须为项目或任务负责人。工具自动填入 `schema_version=2`、`task_binding` 和当前工具与模型信息。流程 `flow` 填 2 至 8 个短步骤，每步至多 80 字。用 `decision_points` 明确需要确认的事项。费用和时长使用带单位的估算，不能估算时写明原因。公开方案最多 64 KiB，长文用 `document_url` 指向 HTTPS 文档或 PR。
+
+```bash
+state="$PWD/.project/lifecycle-123.json"
+python3 scripts/project_lifecycle.py record --state "$state" --kind solution --file /tmp/solution.json --publish
+python3 scripts/project_lifecycle.py proposal-status --state "$state"
+```
+
+- 首次提交默认交给项目负责人，已有确认人时沿用。提交和重试都回读方案 ID 与完整摘要。同版重试返回 `created=false`，保留当前结论。响应丢失可重试原文件。接口缺失或回读不符时停止，不会降级到评论。
+- `wait_for_review` 表示仍待真人决定。审核人在 Project 打开方案概况和详情，核对流程、风险与成本，直接写结论依据。工具不会代审。
+- `revise` 时阅读 `evidence`，按意见修改原文件并补充 `revision_note`，再运行相同发布命令。已通过的方案必须由负责人先在网页重新发起，才能修订。
+- `check_version` 时加 `--include-document` 读取当前原文。跨工作区接手修订时先核对任务及内容，再向发布命令追加 `--base-revision N`，N 是刚读到的关卡 `revision`。不要用任务修订代替。确认人失去权限时由负责人在网页改派。
+- `verify_approval` 只提示下一步，仍需运行 `approve`。审批绑定方案 ID、完整 SHA-256、当前任务与人工决定。任务有变化时旧引用失效。
 
 ## 方案版本与独立设计 PR
 
@@ -88,10 +104,10 @@ python3 scripts/project_lifecycle.py record --state .project/lifecycle-123.json 
 
 `document_paths` 中的设计文件都要修改，`index_paths` 仅允许额外索引。路径限于 `docs/` 下的 Markdown、MDX 或 reStructuredText。按仓库实际策略填写检查，格式为 `upstream/应用 slug/检查名` 或 `origin/status/提交状态名称`。至少指定一项。强制人工审查时设 `review_required=true`，其余情况仍记录审查状态。检查来源、结论和完整 head 均须匹配。客户端不会推断仓库的全部保护规则。
 
-1. 发布方案时，客户端从 Project 绑定任务、负责人、正文摘要及适用的任务修订。在 Project 的“确认关卡 → 方案评审”里，由人工决策人把方案评论显示的 `solution:<16 位摘要>` 写入依据。该版本号用于核对所审内容。Agent 不调用审批接口。普通任务核对 `delivery_gates.solution`，已启用协作的任务使用 `execution-review` 的同一份任务版本和关卡。读取失败即停止。
-2. 只读运行 `approve` 核对关卡。历史 `--by`、`--reference` 只能额外校验决策人 ID 和方案评论 ID。旧本地审批、缺少版本的旧方案和未发布材料均不能放行。升级时保留旧记录，按当前范围重新发布并评审。
+1. 发布结构化方案时，客户端从 Project 绑定任务、负责人、正文摘要及适用的任务修订。普通任务核对 `delivery_gates.solution`，自动化任务核对审核摘要。服务端返回的方案原文、当前决定与本地版本必须一致。
+2. 只读运行 `approve` 核对关卡。可用 `--by` 和 `--reference` 额外核对实际决定人和方案 ID。旧版讨论方案仍检查原评论、版本标记、发表时间与审批依据，结构化方案校验失败时不能走旧路径。
 3. 在各产品仓库单独提交文档 PR，禁止混入代码或测试。合并后从对应工作区运行 `design-pr`，指定共享的绝对状态文件路径。它读取 GitHub 的最终差异和检查结果，核对文件总数、重命名双方路径和适用审查，再次读取 Project 后写入独立的设计记录。`--publish` 发布并回读证据。不要把设计 PR 写入功能交付目标。
-4. 重新进入开发、验证、交付或回退前执行对应 `advance`，即使当前已处在该阶段。每个额外仓库追加一次 `--checkout /path/to/other`。缺证、版本变化、超时或无法从最近 100 条讨论确认最新记录时，保留现状，记录一次具体阻塞并重新核实。功能 PR 的 `verification_commit_sha` 和 `commit_sha` 必须等于该仓库验证记录 `source_revisions` 中的 SHA。
+4. 重新进入开发、验证、交付或回退前执行对应 `advance`，即使当前已处在该阶段。每个额外仓库追加一次 `--checkout /path/to/other`。缺证、版本变化、超时或无法从最近 100 条讨论确认最新设计 PR 记录时，保留现状，记录一次具体阻塞并重新核实。功能 PR 的 `verification_commit_sha` 和 `commit_sha` 必须等于该仓库验证记录 `source_revisions` 中的 SHA。
 
 ```bash
 lifecycle="$HOME/.codex/skills/yeying-project/scripts/project_lifecycle.py"

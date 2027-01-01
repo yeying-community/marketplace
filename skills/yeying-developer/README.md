@@ -90,7 +90,7 @@ python3 ../yeying-project/scripts/project_lifecycle.py record \
   --file /tmp/solution.json --publish
 ```
 
-List all affected repositories in [design_scope](references/development-workflow.md). Ask the human reviewer to include the published `solution:<version>` in their Project decision. A revised solution requires a new review. The approve command only reads a human decision.
+List all affected repositories in [design_scope](references/development-workflow.md). Project links the human decision to the reviewed version. Use `proposal-status` to check feedback and add `revision_note` on resubmission. A revised solution requires a new review. The approve command only reads a human decision.
 
 ### Independent design PRs
 

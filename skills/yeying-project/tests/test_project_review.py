@@ -147,16 +147,25 @@ class ProjectReviewTest(unittest.TestCase):
         response = {"page": 2, "filter": "waiting", "items": [{
             "task": {"id": 12, "name": "交付", "project_id": 3, "delivery_gates": "private-value"},
             "automation": {"revision": 4, "policy": "private-value"}, "run": {"id": 5, "identity": "private-value"},
-            "follow_up": {"next_action": "补测", "resume_when": "回归通过"}, "overdue": True,
+            "follow_up": {"next_action": "补测", "resume_when": "回归通过"}, "overdue": True, "needs_proposal": True,
         }], "versions": ["private-value"]}
         args = ["execution-inbox", "--project-id", "3", "--filter", "waiting", "--page", "2"]
         request, result = self.invoke(args, response)
         request.assert_called_once_with({}, "GET", "/api/project/execution/workbench",
                                         {"project_id": 3, "filter": "waiting", "page": 2})
         self.assertEqual(result["items"][0]["follow_up"]["next_action"], "补测")
+        self.assertTrue(result["items"][0]["needs_proposal"])
         self.assertEqual(result["items"][0]["run"], {"id": 5})
         response["items"][0]["task"]["project_id"] = 4
         self.invoke(args, response, False)
+
+    def test_compact_review_shows_structured_binding_without_inline_document(self):
+        response = self.snapshot()
+        gate = response["review"]["gates"]["solution"]
+        fields = {"proposal_id": 123, "proposal_mode": "structured", "proposal_version": "a"*16, "proposal_sha256": "a"*64}
+        gate.update(fields, proposal_snapshot={"document": "private-value"})
+        _, result = self.invoke(["execution-review", "--task-id", "12"], response)
+        self.assertEqual(result["review"]["gates"]["solution"], dict(fields, revision=3, status="pending"))
 
     def test_follow_up_uses_project_profile_and_two_versions_only_sets(self):
         response = {"version": 1, "follow_up": {"task_revision": 4, "owner_id": 7, "secret": "private-value"}}

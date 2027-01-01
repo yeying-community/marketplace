@@ -21,6 +21,8 @@ python3 scripts/project_api.py execution-review --task-id 123 --profile project
 
 `execution-inbox` 使用常规项目令牌，限定一个项目，列出当前账号参与、待审或负责跟进的任务。每页最多 50 条，返回实际分类、页码、总数和 `last_page`。默认 `auto`，翻页时传回实际分类。输出保留当前关卡类型、确认人离开项目提示、跟进、逾期、失败证据类型与运行状态，不复制配置提案、运行身份和完整事件。
 
+工作台的 `needs_proposal` 标记待发起的方案。审核摘要提供 `proposal_mode`、`proposal_id`、`proposal_version` 和 `proposal_sha256`，不展开正文。常规项目凭据可以通过[生命周期命令](lifecycle.md)单独回读原文。
+
 `execution-review` 只发一次 GET。默认 `[agent]`，也可明确选择 `[project]`，鉴权失败不会换用更高权限重试。核对 `review.revision`、`head_sha`、`risk`、`acceptance`、`gates`、`missing`、`evidence` 和 `next_step`。遇到 `needs_reassignment` 时将改派建议交给负责人，失去权限的原确认人或跟进人无法继续处理。Agent 的 `report` 只反映本修订执行情况。预算的 `request_blockers` 约束新运行，最终验收以服务端的关卡和证据校验为准。所有 AK/SK 都不能代表人工审批。
 
 ## 核对交付和重查 GitHub
