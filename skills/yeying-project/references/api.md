@@ -33,6 +33,7 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `file-info` | `GET /api/project/task/filedetail` | 项目范围 |
 | `download` | `GET /api/project/task/filedown` | 项目范围 |
 | `execution-inbox` | `GET /api/project/execution/workbench` | Regular profile, explicit project ID. Use `solution_mine` or `solution_others` for visible proposals sorted by wait time. |
+| `execution-daily` | `GET /api/project/execution/workbench?view=daily&project_id=…` | Regular profile, explicit project ID. One read for personal reviews, follow-ups and owned blocked tasks. Each group includes its total and up to five items. Tasks can appear in several groups. |
 | `execution-waits` | `GET /api/project/execution/workbench?view=solution_waits&project_id=…` | Regular profile, explicit project ID. Longest known wait per visible queue and paired review and revision durations from up to 200 recent events. |
 | `execution-history` | `GET /api/project/gates/history?task_id=…` | Regular profile, task visibility required. Up to 100 gate events and paired waits, omitting documents and written evidence. |
 | `execution-review` | `GET /api/project/execution/one?task_id=…&view=review` | Restricted profile by default, explicit `--profile project` for regular credentials |

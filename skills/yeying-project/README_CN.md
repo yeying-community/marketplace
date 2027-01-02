@@ -73,7 +73,9 @@ python3 scripts/project_api.py projects
 
 ## 读取审核摘要和安排跟进
 
-`execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。`execution-review --task-id 123` 只发一次读取请求，返回当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。
+每天开始工作时，用 `execution-daily --project-id 8` 发一次常规项目签名请求，查看本人待审、本人跟进和本人负责的阻塞任务。每组显示总数及前五项，跨组会重复。待审先排复查逾期，再优先待审方案或阻塞任务，随后看风险和等待时间。旧服务返回普通列表时命令提示核对版本。摘要按需读取，不会自动提醒或审批。
+
+`execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。处理前用 `execution-review --task-id 123` 重新读取当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。
 
 查看方案时，用 `execution-inbox --project-id 8 --filter solution_mine` 列出等我处理的方案，改用 `solution_others` 查看正在等谁。服务端先按等待时间排序再分页。`solution_counts` 汇总两个分类，`solution_review` 显示处理人、等待秒数和简短意见。完整退回理由和原文通过 `proposal-status --include-document` 读取。旧服务可继续使用原分类。
 

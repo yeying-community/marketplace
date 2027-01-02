@@ -68,7 +68,9 @@ python3 scripts/project_api.py projects
 
 ## Review and follow-up
 
-Run `execution-inbox --project-id 8 --filter auto` with regular project credentials to see your task queue. Use `execution-review --task-id 123` for a single read of the current target, evidence, gates, execution report, next step and budget. It defaults to the restricted agent credentials. Use `--profile project` to explicitly select regular credentials.
+For a daily overview run `execution-daily --project-id 8`. One signed read with regular project credentials returns your pending reviews, assigned follow-ups and blocked tasks you own. Each group shows its total and up to five tasks. Groups can overlap. Overdue reviews come first, followed by priority for pending proposals or blocked tasks, then risk and waiting time. An older server that returns a regular page will trigger an upgrade message. The command never sends reminders or approves a gate.
+
+Run `execution-inbox --project-id 8 --filter auto` with regular project credentials to see your task queue. Before acting, use `execution-review --task-id 123` for a fresh read of the current target, evidence, gates, execution report, next step and budget. It defaults to the restricted agent credentials. Use `--profile project` to explicitly select regular credentials.
 
 Use `execution-inbox --project-id 8 --filter solution_mine` for proposals waiting on you or `solution_others` for those waiting on someone else. The server lists the longest waits first. `solution_counts` covers both queues across all pages. The optional `solution_review` object shows the action, owners, elapsed seconds and a short preview. Use `proposal-status --include-document` to read the complete proposal and return reason before revising it. The original filters still work with older servers.
 

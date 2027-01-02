@@ -106,6 +106,51 @@ class ProjectReviewTest(unittest.TestCase):
             "session_id": "private-value",
         }
 
+    @staticmethod
+    def daily():
+        item = {"task_id": 2, "project_id": 8, "name": "发布任务", "risk_level": "high",
+                "paused": False, "blocked": True, "review_at": "2027-01-02T02:00:00Z", "overdue": True,
+                "evidence": "private-value", "next_action": "private-value"}
+        return {
+            "view": "daily", "project_id": 8, "server_time": "2027-01-02T12:00:00Z", "limit": 5,
+            "reviews": {"total": 1, "items": [{**item, "reviews": ["solution", "deployment"], "waiting_since": None}]},
+            "follow_ups": {"total": 1, "items": [item.copy()], "notes": "private-value"},
+            "blocked": {"total": 1, "items": [item.copy()]}, "identity": "private-value",
+        }
+
+    def test_daily_is_one_scoped_read_and_one_task_can_need_different_actions(self):
+        call, result = self.invoke(["execution-daily", "--project-id", "8"], self.daily())
+        call.assert_called_once_with({}, "GET", "/api/project/execution/workbench",
+                                     {"project_id": 8, "view": "daily"}, profile="project")
+        self.assertEqual(result["reviews"]["items"][0]["reviews"], ["solution", "deployment"])
+        self.assertIsNone(result["reviews"]["items"][0]["waiting_since"])
+        self.assertTrue(result["follow_ups"]["items"][0]["overdue"])
+        self.assertEqual(result["blocked"]["total"], 1)
+        call, _ = self.invoke(["execution-daily", "--project-id", "-1"], None, False)
+        call.assert_not_called()
+        data = self.daily()
+        data["reviews"] = {"total": 0, "items": []}
+        row = data["blocked"]["items"][0]
+        data["blocked"] = {"total": 52, "items": [{**row, "task_id": n} for n in range(1, 6)]}
+        result = project_review.daily_view(data, 8)
+        self.assertEqual(len(result["blocked"]["items"]), 5)
+        self.assertEqual(result["blocked"]["total"], 52)
+
+    def test_daily_rejects_old_unscoped_mismatched_or_duplicate_groups(self):
+        data = self.daily()
+        for change in ({"view": "other"}, {"project_id": 9}, {"server_time": None}, {"limit": 6},
+                       {"reviews": None}, {"blocked": {"total": True, "items": []}},
+                       {"follow_ups": {"total": 2, "items": data["follow_ups"]["items"] * 2}}):
+            self.invoke(["execution-daily", "--project-id", "8"], {**data, **change}, False)
+        for group, change in (("reviews", {"reviews": ["unknown"]}), ("reviews", {"paused": True}),
+                              ("reviews", {"project_id": 9}), ("reviews", {"waiting_since": "invalid"}),
+                              ("blocked", {"blocked": False}), ("blocked", {"task_id": 0}),
+                              ("follow_ups", {"review_at": None}), ("follow_ups", {"name": ["private-value"]})):
+            data = self.daily()
+            data[group]["items"][0].update(change)
+            with self.assertRaises(project_review.ReviewError):
+                project_review.daily_view(data, 8)
+
     def test_waits_use_one_scoped_regular_read_and_omit_materials(self):
         call, result = self.invoke(["execution-waits", "--project-id", "8"], self.waits())
         call.assert_called_once_with({}, "GET", "/api/project/execution/workbench",

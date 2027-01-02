@@ -14,6 +14,7 @@
 需要 Project 服务端已完成 2026-12-26 的跟进迁移及配套代码升级。未提供摘要的旧服务会返回明确错误，客户端不会自动退回到包含讨论、附件和完整历史的读取。可按实际需要显式运行旧版 `execution-one`。
 
 ```bash
+pyenv exec python3 scripts/project_api.py execution-daily --project-id 8
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter waiting --page 1
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_mine
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_others
@@ -22,6 +23,16 @@ python3 scripts/project_api.py execution-review --task-id 123
 python3 scripts/project_api.py execution-review --task-id 123 --profile project
 python3 scripts/project_api.py execution-history --task-id 123
 ```
+
+`execution-daily` 使用常规项目令牌，一次读取 `GET /api/project/execution/workbench?view=daily&project_id=8`。按 `server_time` 标注读取时间，分别展示三组的完整数量 `total` 和前五项 `items`。同组按任务去重，跨组可能重叠。仅保留任务编号、项目编号、名称、风险、是否暂停、是否阻塞、复查日期和是否逾期。待审组另带 `reviews` 关卡种类和 `waiting_since` 等待起点。
+
+| 分组 | 阅读顺序 |
+| --- | --- |
+| `reviews` | 本人被指派且可审核的任务。与工作台 `review` 顺序一致，先排复查逾期，再优先待审方案或阻塞任务，随后按风险和等待时间排列 |
+| `follow_ups` | 本人负责的人工跟进，按复查时间从早到晚排列。任务暂停时保留跟进 |
+| `blocked` | 本人负责的工作流阻塞任务。项目内已无任务负责人时由项目负责人接手。优先复查逾期和高风险事项 |
+
+该命令不分页，旧服务返回普通列表、响应范围不符、组内重复或数量缺损时直接报错。处理前用 `execution-review` 核对当前版本和权限。决定由用户在网页逐项确认，签名令牌不能调用网页的 `review_queue` 视图。
 
 `execution-inbox` 使用常规项目令牌，限定一个项目，列出当前账号参与、待审或负责跟进的任务。每页最多 50 条，返回实际分类、页码、总数和 `last_page`。默认 `auto`，翻页时传回实际分类。输出保留当前关卡类型、确认人离开项目提示、跟进、逾期、失败证据类型与运行状态，不复制配置提案、运行身份和完整事件。
 

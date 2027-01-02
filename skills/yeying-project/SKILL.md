@@ -89,6 +89,7 @@ python3 scripts/project_lifecycle.py archive-link --state /path/to/repository/.p
 python3 scripts/project_lifecycle.py advance --state /path/to/repository/.project/lifecycle-123.json --to implementation
 
 # Project-backed Agent run. Request uses [project], claim and report use [agent].
+pyenv exec python3 scripts/project_api.py execution-daily --project-id 8
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter auto
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_mine
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_others
@@ -198,7 +199,9 @@ For automation-managed tasks, follow [references/execution-api.md](references/ex
 
 ### 审核与阻塞跟进
 
-先用常规项目令牌运行 `execution-inbox --project-id <id> --filter auto`，按审核、等待、执行中的顺序读取当前账号的事项。需要某个分类时显式传 `review`、`waiting`、`running` 或 `all`。用 `execution-review --task-id <id>` 一次获取当前修订、风险、目标提交、证据、下一步、跟进和累计预算。默认使用受限令牌，只有常规令牌时显式加 `--profile project`。检查 `permissions` 和 `next_step`，执行成功、预算剩余或本地记录均不代表人工确认。
+用户询问今天要处理什么或要求个人每日摘要时，用常规项目令牌运行 `execution-daily --project-id <id>`。按本人待审、本人跟进、本人负责的阻塞任务分别报告总数和前五项，指出复查逾期和高风险任务。同一任务可出现在多组，不合计成独立任务数。保留服务端顺序，标明摘要范围和读取时间。旧服务返回普通列表时提示升级，不按单页推算。不要自动催办、代人审批或写入任务。
+
+需要完整列表时用常规项目令牌运行 `execution-inbox --project-id <id> --filter auto`，按审核、等待、执行中的顺序读取当前账号的事项。需要某个分类时显式传 `review`、`waiting`、`running` 或 `all`。处理前用 `execution-review --task-id <id>` 重新获取当前修订、风险、目标提交、证据、下一步、跟进和累计预算。默认使用受限令牌，只有常规令牌时显式加 `--profile project`。检查 `permissions` 和 `next_step`，执行成功、预算剩余或本地记录均不代表人工确认。
 
 用户询问方案待办时，用 `--filter solution_mine` 查等我处理的方案，用 `--filter solution_others` 查等他人处理的方案。先报服务端的 `solution_counts`，再按等待时间从长到短列出处理人、行动和理由。两类总数覆盖全部页。旧服务无计数时说明版本限制，不能从当前页推算总数。
 

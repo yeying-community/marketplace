@@ -43,6 +43,9 @@ def add_commands(subparsers) -> None:
                        default="auto", help="方案待办按等待时间排序，solution_mine 等我处理，solution_others 等他人处理")
     inbox.add_argument("--page", type=int, default=1)
 
+    daily = subparsers.add_parser("execution-daily", help="读取指定项目中本人待审、跟进和负责的阻塞任务")
+    daily.add_argument("--project-id", type=int, required=True)
+
     waits = subparsers.add_parser("execution-waits", help="读取两类方案中等待最久的事项和已完成审核、修订的用时")
     waits.add_argument("--project-id", type=int, required=True)
 
@@ -192,6 +195,45 @@ def _instant(value: Any) -> bool:
         return isinstance(value, str) and dt.datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
     except ValueError:
         return False
+
+
+def _daily_item(raw: Any, project_id: int, group: str) -> dict:
+    item = _fields(raw, ("task_id", "project_id", "name", "risk_level", "paused", "blocked", "review_at", "overdue"))
+    if (len(item) != 8 or type(item["project_id"]) is not int or item["project_id"] != project_id
+            or not _count(item["task_id"]) or not item["task_id"] or not isinstance(item["name"], str)
+            or item["risk_level"] not in ("low", "medium", "high")
+            or any(type(item[k]) is not bool for k in ("paused", "blocked", "overdue"))
+            or (item["review_at"] is not None and not _instant(item["review_at"]))
+            or ((item["overdue"] or group == "follow_ups") and not item["review_at"])
+            or (group == "blocked" and not item["blocked"])):
+        raise ReviewError("每日摘要的任务、项目或处理状态无效")
+    if group == "reviews":
+        kinds = raw.get("reviews")
+        if (item["paused"] or not isinstance(kinds, list) or not kinds
+                or any(kind not in ("solution", "deployment", "acceptance") for kind in kinds)
+                or len(set(kinds)) != len(kinds) or "waiting_since" not in raw
+                or (raw["waiting_since"] is not None and not _instant(raw["waiting_since"]))):
+            raise ReviewError("每日摘要的待审关卡或等待起点无效")
+        item.update(reviews=kinds, waiting_since=raw["waiting_since"])
+    return item
+
+
+def daily_view(data: Any, project_id: int) -> dict:
+    result = _fields(data, ("view", "project_id", "server_time", "limit"))
+    if (result.get("view") != "daily" or type(result.get("project_id")) is not int
+            or result["project_id"] != positive(project_id) or not _instant(result.get("server_time"))
+            or type(result.get("limit")) is not int or not 1 <= result["limit"] <= 5):
+        raise ReviewError("服务未返回指定项目的每日摘要，请核对 Project 服务版本")
+    for name in ("reviews", "follow_ups", "blocked"):
+        group = _fields(data.get(name), ("total", "items"))
+        if (not _count(group.get("total")) or not isinstance(group.get("items"), list)
+                or len(group["items"]) != min(group["total"], result["limit"])):
+            raise ReviewError("每日摘要的数量与事项不匹配")
+        items = [_daily_item(row, project_id, name) for row in group["items"]]
+        if len({row["task_id"] for row in items}) != len(items):
+            raise ReviewError("每日摘要同一分类中存在重复任务")
+        result[name] = {"total": group["total"], "items": items}
+    return result
 
 
 def _wait_queue(raw: Any, project_id: int) -> dict:
