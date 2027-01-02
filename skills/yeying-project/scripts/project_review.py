@@ -43,6 +43,9 @@ def add_commands(subparsers) -> None:
                        default="auto", help="方案待办按等待时间排序，solution_mine 等我处理，solution_others 等他人处理")
     inbox.add_argument("--page", type=int, default=1)
 
+    waits = subparsers.add_parser("execution-waits", help="读取两类方案中等待最久的事项和已完成审核、修订的用时")
+    waits.add_argument("--project-id", type=int, required=True)
+
     review = subparsers.add_parser("execution-review", help="一次读取审核摘要、当前证据和执行预算")
     review.add_argument("--task-id", type=int, required=True)
     review.add_argument("--profile", choices=("agent", "project"), default="agent", help="默认使用受限 Agent 令牌")
@@ -177,6 +180,76 @@ def inbox_view(data: Any, project_id: int, requested_filter: str = "auto") -> di
         row["follow_up"] = _follow_up(item.get("follow_up"))
         row["run"] = None if item.get("run") is None else _fields(item["run"], ("id", "status"))
         result["items"].append(row)
+    return result
+
+
+def _count(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _instant(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and dt.datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _wait_queue(raw: Any, project_id: int) -> dict:
+    queue = _fields(raw, ("total", "unknown", "oldest"))
+    if (len(queue) != 3 or not _count(queue["total"]) or not _count(queue["unknown"])
+            or queue["unknown"] > queue["total"]):
+        raise ReviewError("方案等待数量无效，请重新读取")
+    if queue["total"] == queue["unknown"]:
+        if queue["oldest"] is not None:
+            raise ReviewError("没有可靠起点的方案不能参与排序")
+        return queue
+    item = _fields(queue["oldest"], ("task_id", "project_id", "name", "action", "owner_ids",
+                                     "waiting_since", "waiting_seconds"))
+    owners = item.get("owner_ids")
+    if (not _count(item.get("task_id")) or not item["task_id"]
+            or type(item.get("project_id")) is not int or item["project_id"] != project_id
+            or not isinstance(item.get("name"), str)
+            or item.get("action") not in ("review", "revise", "submit_solution", "reassign_reviewer", "unblock")
+            or not isinstance(owners, list) or not owners or any(not _count(i) or not i for i in owners)
+            or not _instant(item.get("waiting_since")) or not _count(item.get("waiting_seconds"))):
+        raise ReviewError("等待最久的方案与项目或处理人不匹配，请重新读取")
+    queue["oldest"] = item
+    return queue
+
+
+def _wait_sample(raw: Any) -> dict:
+    sample = _fields(raw, ("count", "median_seconds", "max_seconds"))
+    count = sample.get("count")
+    if len(sample) != 3 or not _count(count):
+        raise ReviewError("评审用时样本无效")
+    median, longest = sample["median_seconds"], sample["max_seconds"]
+    if count == 0:
+        if median is not None or longest is not None:
+            raise ReviewError("空样本不能提供评审用时")
+    elif (not _count(longest) or type(median) not in (int, float) or not 0 <= median <= longest
+          or median % 1 not in (0, 0.5) or (count % 2 and median % 1) or (count == 1 and median != longest)):
+        raise ReviewError("评审用时与样本数不匹配")
+    return sample
+
+
+def waits_view(data: Any, project_id: int) -> dict:
+    result = _fields(data, ("view", "project_id", "server_time"))
+    if (result.get("view") != "solution_waits" or type(result.get("project_id")) is not int
+            or result["project_id"] != positive(project_id) or not _instant(result.get("server_time"))):
+        raise ReviewError("未返回指定项目的评审用时，请核对 Project 服务版本")
+    queues = _fields(data.get("queues"), ("mine", "others"))
+    result["queues"] = {key: _wait_queue(queues.get(key), project_id) for key in ("mine", "others")}
+    history = _fields(data.get("history"), ("limit", "events", "tasks", "truncated", "unpaired_decisions"))
+    if (not all(_count(history.get(key)) for key in ("limit", "events", "tasks", "unpaired_decisions"))
+            or not history["limit"] or not history["tasks"] <= history["events"] <= history["limit"]
+            or type(history.get("truncated")) is not bool
+            or (history["truncated"] and history["events"] != history["limit"])):
+        raise ReviewError("评审用时统计范围无效")
+    for phase in ("review", "revision"):
+        history[phase] = _wait_sample(data["history"].get(phase))
+    if history["review"]["count"] + history["revision"]["count"] + history["unpaired_decisions"] > history["events"]:
+        raise ReviewError("评审区间与事件数量不匹配")
+    result["history"] = history
     return result
 
 

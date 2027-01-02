@@ -646,6 +646,12 @@ def main() -> int:
                 "page": project_review.positive(args.page),
             })
             data = project_review.inbox_view(response, args.project_id, args.filter)
+        elif args.command == "execution-waits":
+            project_id = project_review.positive(args.project_id)
+            response = request_api(config, "GET", "/api/project/execution/workbench", {
+                "project_id": project_id, "view": "solution_waits",
+            }, profile="project")
+            data = project_review.waits_view(response, project_id)
         elif args.command == "execution-review":
             response = request_api(config, "GET", "/api/project/execution/one", {
                 "task_id": project_review.positive(args.task_id), "view": "review",

@@ -72,6 +72,8 @@ Run `execution-inbox --project-id 8 --filter auto` with regular project credenti
 
 Use `execution-inbox --project-id 8 --filter solution_mine` for proposals waiting on you or `solution_others` for those waiting on someone else. The server lists the longest waits first. `solution_counts` covers both queues across all pages. The optional `solution_review` object shows the action, owners, elapsed seconds and a short preview. Use `proposal-status --include-document` to read the complete proposal and return reason before revising it. The original filters still work with older servers.
 
+`execution-waits --project-id 8` uses one regular signed request to find the longest known wait in each queue. It reports counts, median and maximum durations separately for review and revision. The sample covers up to 200 recent proposal events from unfinished tasks visible in your workbench. Check unknown start times, truncation and unpaired decisions before drawing conclusions. A missing duration is distinct from zero seconds.
+
 `execution-history --task-id 123` uses the regular project profile to read up to 100 gate events with server-paired review and revision intervals. It omits proposal documents and written evidence, leaving incomplete intervals unknown. Use `execution-review` for the current decision and evidence.
 
 With the appropriate project or task role, `execution-follow-up` can set one assignment using both the task revision and follow-up version. Include the owner, reason, next action, a time with an explicit offset, and the condition for resuming. Re-read on conflict or uncertain delivery. Approvals, changes to human-authored assignments and resolution require a signed-in person. See the [execution contract](references/execution-api.md) for examples.

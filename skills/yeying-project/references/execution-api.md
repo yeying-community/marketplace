@@ -17,6 +17,7 @@
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter waiting --page 1
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_mine
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_others
+python3 scripts/project_api.py execution-waits --project-id 8
 python3 scripts/project_api.py execution-review --task-id 123
 python3 scripts/project_api.py execution-review --task-id 123 --profile project
 python3 scripts/project_api.py execution-history --task-id 123
@@ -27,6 +28,16 @@ python3 scripts/project_api.py execution-history --task-id 123
 支持方案分流的服务在任一分类返回 `solution_counts.mine` 和 `solution_counts.others`，分别统计本人和他人当前处理的可见方案。`solution_mine` 与 `solution_others` 在分页前按等待时间从长到短排序。暂停、已结束、失效和已批准的方案不计入。未提交和退回归负责人，提交和重提归当前确认人，确认人失去权限后归负责人处理改派。权限与计数均按本次请求重新计算。
 
 `solution_review.queue` 为 `mine`、`others` 或 null。`waiting_seconds` 按服务端时间与本轮起点计算，0 表示刚开始，缺少可靠起点或暂停时为 null。等待时间不用于计算开发工时，也不触发催办。旧服务使用原分类时可以省略这些字段。显式请求方案分类时，若服务不支持、返回分类不一致或数量不符，命令报错，不会改查全部任务。
+
+`execution-waits` 使用常规项目令牌读取一次 `GET /api/project/execution/workbench?view=solution_waits&project_id=8`。命令不分页。旧服务返回普通列表、响应范围不符或数据缺损时直接报错。
+
+| 输出 | 使用方式 |
+| --- | --- |
+| `queues.mine`、`queues.others` | 分别表示等本人、等他人处理。总数 `total` 包含未知起点 `unknown`。只有可靠起点参与排序，无可排序项时 `oldest=null` |
+| `oldest` | 包含任务 ID、项目 ID、标题、处理人、动作、等待起点和秒数。需要处理时先读取 `execution-review`，核对人工跟进、建议动作和权限 |
+| `history.events`、`tasks`、`limit`、`truncated` | 当前账号可见的未完成、未归档工作台任务，按最近 200 条方案事件取样。完成任务会退出样本，不能直接对比项目全程表现 |
+| `history.review`、`history.revision` | 提交至人工决定、退回至下一次提交各有 `count`、`median_seconds` 和 `max_seconds`。中位数可含半秒，无样本时两个时长均为 null。改派仅重置当前待审人的起点 |
+| `history.unpaired_decisions` | 无法匹配提交的决定数，不计入审核样本。时长按自然时间计算，不能折算人工工时 |
 
 `execution-history` 仅使用常规项目凭据读取 `/api/project/gates/history`。保留最近 100 条关卡事件的人员、结论状态和版本短标识，以及服务端配对的 `wait.phase`、起始日志 ID `wait.from_id` 和秒数 `wait.seconds`。省略审批依据、方案原文和完整 SHA。查看当前审批依据用 `execution-review`。缺少起点时不补算，0 秒表示同秒完成。
 

@@ -85,6 +85,78 @@ class ProjectReviewTest(unittest.TestCase):
         data["review"]["evidence"] = []
         self.assertEqual(project_review.review_view(data, 12)["review"]["evidence"], {})
 
+    @staticmethod
+    def waits():
+        return {
+            "view": "solution_waits", "project_id": 8, "server_time": "2027-01-01T12:00:00.000000Z",
+            "queues": {
+                "mine": {"total": 3, "unknown": 1, "oldest": {
+                    "task_id": 14, "project_id": 8, "name": "核对方案", "owner_ids": [3], "action": "review",
+                    "waiting_since": "2027-01-01T11:59:00Z", "waiting_seconds": 60,
+                    "proposal_snapshot": "private-value", "evidence": "private-value",
+                }},
+                "others": {"total": 1, "unknown": 1, "oldest": None, "identity": "private-value"},
+            },
+            "history": {
+                "events": 4, "tasks": 1, "limit": 200, "truncated": False, "unpaired_decisions": 0,
+                "review": {"count": 2, "median_seconds": 0.5, "max_seconds": 1, "raw": "private-value"},
+                "revision": {"count": 1, "median_seconds": 0, "max_seconds": 0},
+                "logs": ["private-value"],
+            },
+            "session_id": "private-value",
+        }
+
+    def test_waits_use_one_scoped_regular_read_and_omit_materials(self):
+        call, result = self.invoke(["execution-waits", "--project-id", "8"], self.waits())
+        call.assert_called_once_with({}, "GET", "/api/project/execution/workbench",
+                                     {"view": "solution_waits", "project_id": 8}, profile="project")
+        self.assertEqual(result["queues"]["mine"]["oldest"]["owner_ids"], [3])
+        self.assertEqual(result["queues"]["others"], {"total": 1, "unknown": 1, "oldest": None})
+        self.assertEqual(result["history"]["review"], {"count": 2, "median_seconds": 0.5, "max_seconds": 1})
+        self.assertEqual(result["history"]["revision"]["max_seconds"], 0)
+        call, _ = self.invoke(["execution-waits", "--project-id", "0"], None, False)
+        call.assert_not_called()
+
+    def test_waits_do_not_estimate_from_a_page_or_accept_another_projects_task(self):
+        for value in ({"items": ["private-value"]}, {**self.waits(), "project_id": 2},
+                      {**self.waits(), "server_time": "bad"}, {**self.waits(), "queues": {}}):
+            call, _ = self.invoke(["execution-waits", "--project-id", "8"], value, False)
+            self.assertEqual(call.call_count, 1)
+        for change in ({"project_id": 9}, {"owner_ids": []}, {"owner_ids": [True]}, {"task_id": -1},
+                       {"name": ["private-value"]}, {"waiting_seconds": None}, {"waiting_seconds": -1},
+                       {"waiting_since": "2027-01-01"}, {"action": "approve"}):
+            data = self.waits()
+            data["queues"]["mine"]["oldest"].update(change)
+            with self.assertRaises(project_review.ReviewError):
+                project_review.waits_view(data, 8)
+        for change in ({"total": True}, {"unknown": 4}, {"unknown": 3}, {"oldest": None}):
+            data = self.waits()
+            data["queues"]["mine"].update(change)
+            with self.assertRaises(project_review.ReviewError):
+                project_review.waits_view(data, 8)
+
+    def test_waits_preserve_empty_samples_and_check_history_boundaries(self):
+        data = self.waits()
+        empty = {"count": 0, "median_seconds": None, "max_seconds": None}
+        data["history"].update({"events": 200, "truncated": True, "unpaired_decisions": 200,
+                                "review": empty, "revision": empty})
+        result = project_review.waits_view(data, 8)
+        self.assertIsNone(result["history"]["review"]["median_seconds"])
+        self.assertTrue(result["history"]["truncated"])
+        for change in ({"events": 201}, {"tasks": 5}, {"truncated": 1}, {"truncated": True},
+                       {"unpaired_decisions": 2}, {"limit": -1}, {"revision": None}):
+            data = self.waits()
+            data["history"].update(change)
+            with self.assertRaises(project_review.ReviewError):
+                project_review.waits_view(data, 8)
+        for change in ({"count": 0}, {"count": 1}, {"count": False}, {"median_seconds": -1},
+                       {"median_seconds": 0.25}, {"median_seconds": float("nan")}, {"median_seconds": 2},
+                       {"max_seconds": 1.5}, {"max_seconds": None}, {"median_seconds": "private-value"}):
+            data = self.waits()
+            data["history"]["review"].update(change)
+            with self.assertRaises(project_review.ReviewError):
+                project_review.waits_view(data, 8)
+
     def test_review_preserves_delivery_contract_and_filters_private_fields(self):
         data = self.snapshot()
         suite = {"suite": "project", "suite_revision": "a" * 40, "case_ids": ["PJ-AUTO-014", "PJ-AUTO-015"]}
