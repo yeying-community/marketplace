@@ -1,7 +1,7 @@
 """Controller owns decisions. Neither model has a GitHub identity."""
 
 from contracts import reproduce
-from gates import ENQUEUE, can_merge, protection
+from gates import ENQUEUE, can_merge, protection, verify_suite
 from github_api import GitHub, RateLimit, Rejected, current
 from model_client import INSTRUCTIONS, WORKER, Client
 from review_core import (
@@ -69,6 +69,7 @@ def check_receipt(api, report):
         and check["id"] == report.get("check_id", check["id"]),
         "检查结论或来源不符",
     )
+    verify_suite(api, check, report["head"], api.repo["app_id"])
     report["check_id"] = check["id"]
     return True
 
@@ -201,7 +202,7 @@ def evaluate(api, ledger, report, pr, client):
     repo = api.repo
     # Only an immutable, successful read-only capture can skip re-fetching the
     # full diff. The caller still checks the live PR before and after this step.
-    policy = {k: v for k, v in repo.items() if k not in {"key", "mode"}}
+    policy = {k: v for k, v in repo.items() if k not in {"key", "mode", "trial"}}
     manifest = digest(["yeying-reviewer-v2", report, policy, INSTRUCTIONS, WORKER])
     if report["preview"]:
         cached = ledger.preview(repo["id"], report["number"], manifest)
@@ -290,11 +291,14 @@ def evaluate(api, ledger, report, pr, client):
 
 def run_pr(api, ledger, report, *, recover=False):
     repo, number = api.repo, report["number"]
+    trial = repo.get("trial")
+    require(not trial or trial["number"] == number, "PR 不在试运行范围")
     with ledger.lock(repo["id"], number):
         pending = [(r, op) for r, op in ledger.pending(repo["id"]) if r["number"] == number]
         if recover or (pending and repo["mode"] != "dry_run"):
             require(len(pending) == 1, "没有唯一待对账操作")
             saved, operation = pending[0]
+            require(not trial or all(saved[k] == trial[k] for k in trial), "请按原试运行版本核对待处理回执")
             report.update(saved)
             return reconcile(api, ledger, report, operation)
         pr = current(api, number)

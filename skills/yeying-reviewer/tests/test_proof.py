@@ -69,7 +69,7 @@ class ReproductionTests(unittest.TestCase):
 
 
 class ContractTests(unittest.TestCase):
-    def run_check(self, before, after, path="policy.json"):
+    def run_check(self, before, after, path="policy.json", **change):
         from contracts import reproduce
 
         api = Mock()
@@ -78,7 +78,9 @@ class ContractTests(unittest.TestCase):
         }
         api.file.side_effect = [before, after]
         result = reproduce(
-            api, {"ancestor": "a" * 40, "head": "b" * 40}, [{"filename": path, "status": "modified"}]
+            api,
+            {"ancestor": "a" * 40, "head": "b" * 40},
+            [{"filename": path, "status": "modified", **change}],
         )
         self.assertEqual(api.file.call_args_list[0].args, ("a" * 40, path))
         return result
@@ -92,6 +94,24 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(finding["severity"], "P0")
             self.assertEqual(finding["path"], "policy.json")
         self.assertTrue(self.run_check("[transfer]\ndouble=false", "[transfer]\ndouble=true", "policy.toml"))
+
+    def test_proven_inline_and_ambiguous_locations(self):
+        def position(old, new, patch, adds, deletes, rebuilt=False):
+            result = self.run_check(
+                old, new, "policy.toml", patch=patch, additions=adds, deletions=deletes, rebuilt=rebuilt
+            )
+            finding = next(iter(result.values()))
+            return finding["side"], finding["line"]
+
+        old = "[transfer]\ndouble=false"
+        new = "[transfer]\ndouble=true"
+        replacement = "@@ -2 +2 @@\n-double=false\n+double=true"
+        self.assertEqual(position(old, new, replacement, 1, 1), ("RIGHT", 2))
+        self.assertEqual(position(old, "[transfer]", "@@ -2 +1,0 @@\n-double=false", 0, 1), ("LEFT", 2))
+        self.assertEqual(position(old, new, replacement, 1, 1, True), ("FILE", 0))
+        self.assertEqual(position(old, new + "\n# comment", replacement + "\n+# comment", 2, 1), ("FILE", 0))
+        moves = "@@ -2 +1,0 @@\n-double=false\n@@ -3,0 +3 @@\n+# comment"
+        self.assertEqual(position(old + "\n", "[transfer]\n\n# comment", moves, 1, 1), ("FILE", 0))
 
     def test_ambiguous_data_fails_closed(self):
         for text in ('{"transfer":{},"transfer":{}}', "{bad json"):

@@ -68,6 +68,29 @@ In `status`, counts covers confirmed findings only. Inspect manual_count separat
 python3 scripts/reviewer.py explain --repo example-org/sample --number 7 --version "$VERSION"
 ```
 
+### Single-PR trial
+
+Keep the trial config and ledger in their own private directory outside the scheduler configuration. Install an independent reviewer App on the authorized test repository. In the repository entry, before any nested table, pin the approved PR number and the full lowercase base and head SHAs from GitHub.
+
+```toml
+trial = { number = 7, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+```
+
+Keep `mode = "dry_run"` and replace the sample values before running these commands.
+
+```sh
+cfg="$HOME/.config/yeying-reviewer-trial/reviewer.toml"
+python3 scripts/reviewer.py --config "$cfg" doctor --dry-run
+python3 scripts/reviewer.py --config "$cfg" preflight --repo example-org/sample --number 7 --target review
+python3 scripts/reviewer.py --config "$cfg" preview --repo example-org/sample --number 7
+```
+
+Preflight always requests a read-only token. It checks installation grants, the pinned revision and read access to reviews and checks without contacting the model. Inspect `missing_permissions`. Success cannot prove GitHub will accept a write. Trial discovery selects one PR. Other numbers and changed revisions stop new writes. Reconcile pending receipts with the original pin before changing it.
+
+1. With permission to review the test PR, keep `trial`, set `mode = "review"` in the separate config and run `python3 scripts/reviewer.py --config "$cfg" run --repo example-org/sample --number 7`. Verify author, commit, inline feedback, check suite repository and conclusion. Repeat to confirm reuse. Single-line contract violations can appear inline. Ambiguous or reconstructed patches use summary links.
+2. Push a fix and confirm the old pin prevents writes. Check stale approvals and confirm the new revision before updating the pin. For a separate merge trial use `--target merge` to check Contents write access, trusted CI, base and branch protection. Branches requiring approvals must dismiss stale approvals or require approval of the last push. Replies on unresolved bot threads block merging.
+3. Only with permission to merge this revision, set `mode = "merge"` and run the same command. Direct merges must satisfy both repository and branch method restrictions. A queue requiring this reviewer's PR-only check stops before enqueueing because the controller does not publish merge-group checks. Track queue entries until the merge time and commit are verified. Restore `dry_run` afterwards. Removing `trial` extends the configured mode to all eligible PRs on this branch and requires separate scope confirmation.
+
 ### Operations and recovery
 
 ```sh

@@ -35,6 +35,8 @@ class Remote:
         }
         self.classic = {
             "requiresConversationResolution": False,
+            "dismissesStaleReviews": True,
+            "requireLastPushApproval": False,
             "requiresStatusChecks": True,
             "requiresStrictStatusChecks": True,
             "requiresApprovingReviews": True,
@@ -51,7 +53,7 @@ class Remote:
             "mergeQueueEntry": None,
         }
         self.timeout = None
-        self.source = 10
+        self.source = self.review_source = 10
         self.rules = []
 
     def identity(self):
@@ -73,10 +75,13 @@ class Remote:
     def get(self, path):
         if path == "/pulls/1":
             return deepcopy(self.pr)
+        if path.startswith("/compare/"):
+            base = self.pr["base"]["sha"]
+            return {"base_commit": {"sha": base}, "merge_base_commit": {"sha": base}}
         if path.startswith("/check-suites/"):
             return {
-                "repository": {"id": self.source},
-                "head_sha": HEAD,
+                "repository": {"id": self.source if path.endswith("/2") else self.review_source},
+                "head_sha": self.pr["head"]["sha"],
                 "app": {"id": 7 if path.endswith("/2") else 30},
             }
         raise AssertionError(path)
@@ -471,3 +476,102 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.ledger.fetch(version))
         self.tick("dry_run")
         self.assertEqual(len(self.calls), 2)
+
+    def test_receipt_requires_upstream_suite_even_in_review_mode(self):
+        self.remote.review_source = 90
+        with self.assertRaisesRegex(Stop, "目标仓库"):
+            self.tick()
+        self.assertEqual(self.ledger.pending(10)[0][1], "check")
+        self.remote.review_source = 10
+        self.tick()
+        self.assertFalse(self.ledger.pending(10))
+        self.assertEqual(len(self.remote.writes), 2)
+
+    def test_maintainer_reply_on_bot_thread_blocks_merge(self):
+        self.remote.threads = [
+            {
+                "id": 1,
+                "isResolved": False,
+                "comments": {"totalCount": 2, "nodes": [{"author": BOT}]},
+            }
+        ]
+        with self.assertRaisesRegex(Stop, "讨论"):
+            self.tick("merge")
+        self.assertFalse(self.remote.pr["merged"])
+        self.remote.threads[0]["isResolved"] = True
+        self.tick("merge")
+        self.assertTrue(self.remote.pr["merged"])
+
+    def test_require_current_approval_for_protected_branch(self):
+        self.remote.classic["dismissesStaleReviews"] = False
+        with self.assertRaisesRegex(Stop, "过期审批"):
+            self.tick("merge")
+        self.assertFalse(self.remote.pr["merged"])
+        self.remote.classic["requireLastPushApproval"] = True
+        self.tick("merge")
+        self.assertTrue(self.remote.pr["merged"])
+
+    def test_trial_cannot_submit_for_other_pr_or_changed_commit(self):
+        trial = {"number": 1, "head": HEAD, "base": self.remote.pr["base"]["sha"]}
+        for change in ({"number": 2}, {"head": "c" * 40}, {"base": "d" * 40}):
+            self.remote.repo["trial"] = trial | change
+            with self.assertRaisesRegex(Stop, "试运行"):
+                self.tick("merge")
+        self.assertEqual((self.calls, self.remote.writes), ([], []))
+        self.remote.repo["trial"] = trial
+        self.tick("review")
+        self.remote.repo.pop("trial")
+        self.tick("review")
+        self.assertEqual(len(self.remote.writes), 2)
+
+    def test_trial_stops_between_review_and_check(self):
+        self.remote.repo["trial"] = {"number": 1, "head": HEAD, "base": self.remote.pr["base"]["sha"]}
+        original = self.remote.write
+
+        def changed(*args):
+            receipt = original(*args)
+            self.remote.pr["head"]["sha"] = "f" * 40
+            return receipt
+
+        with patch.object(self.remote, "write", side_effect=changed), self.assertRaisesRegex(Stop, "试运行"):
+            self.tick("merge")
+        self.assertEqual([path for path, _ in self.remote.writes], ["/pulls/1/reviews"])
+
+    def test_rule_limits_method_and_queue_cannot_reuse_pr_only_check(self):
+        self.remote.rules = [
+            {
+                "type": "pull_request",
+                "parameters": {
+                    "dismiss_stale_reviews_on_push": True,
+                    "required_review_thread_resolution": False,
+                    "required_approving_review_count": 1,
+                    "require_code_owner_review": False,
+                    "require_last_push_approval": False,
+                    "allowed_merge_methods": ["rebase"],
+                },
+            }
+        ]
+        with self.assertRaisesRegex(Stop, "合并方式"):
+            self.tick("merge")
+        self.remote.graph["isMergeQueueEnabled"] = True
+        self.remote.classic["requiredStatusChecks"].append(
+            {"context": "yeying-reviewer", "app": {"databaseId": 30}}
+        )
+        with self.assertRaisesRegex(Stop, "合并组"):
+            self.tick("merge")
+        self.assertEqual(len(self.remote.writes), 2)
+
+    def test_trial_recovery_does_not_touch_unrelated_pending_receipts(self):
+        self.remote.timeout = "/check-runs"
+        with self.assertRaises(Stop):
+            self.tick()
+        trial = {"number": 1, "base": self.report["base"], "head": HEAD}
+        for update in ({"number": 2}, {"head": "e" * 40}):
+            self.remote.repo["trial"] = trial | update
+            with patch.object(self.remote, "pages") as reads, self.assertRaisesRegex(Stop, "试运行"):
+                self.tick("dry_run", recover=True)
+            reads.assert_not_called()
+            self.assertEqual(len(self.ledger.pending(10)), 1)
+        self.remote.repo["trial"] = trial
+        self.tick("dry_run", recover=True)
+        self.assertFalse(self.ledger.pending(10))

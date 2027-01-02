@@ -68,6 +68,29 @@ App 仅安装到获准仓库，禁用绕过保护。最低读取 Metadata、Cont
 python3 scripts/reviewer.py explain --repo example-org/sample --number 7 --version "$VERSION"
 ```
 
+### 单个 PR 试运行
+
+首次写入用独立私有配置目录，避免定时任务加载试验配置。只给测试仓库安装 Reviewer App，不复用贡献者凭据。在对应 `[[repositories]]` 内、任何子表之前，填写维护者指定的 PR 编号、目标分支当前 SHA 和 Fork 提交 SHA。两者都取自 GitHub PR 详情，均为 40 位小写十六进制值。
+
+```toml
+trial = { number = 7, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+```
+
+保留 `mode = "dry_run"`，先检查 App、隔离客户端和试运行范围。把下列示例仓库、编号和配置路径换成实际值。
+
+```sh
+cfg="$HOME/.config/yeying-reviewer-trial/reviewer.toml"
+python3 scripts/reviewer.py --config "$cfg" doctor --dry-run
+python3 scripts/reviewer.py --config "$cfg" preflight --repo example-org/sample --number 7 --target review
+python3 scripts/reviewer.py --config "$cfg" preview --repo example-org/sample --number 7
+```
+
+`preflight` 强制使用只读令牌，不调用模型。它核对 App 安装权限、PR 范围、当前提交和评审及检查的读取能力。缺少的授权见 `missing_permissions`。预检成功只表明这些前提满足，不能证明 GitHub 接受写入。试运行期间自动发现只选择指定 PR，手动指定另一编号或版本变化均停止新写入。若存在待对账记录，先用原试运行编号和版本执行只读对账。
+
+1. 取得测试评审授权后，在独立配置中切换到 `review`，保留 `trial`，执行 `python3 scripts/reviewer.py --config "$cfg" run --repo example-org/sample --number 7`。核对 Review 作者、提交、行内评论、Check Run 所属仓库及结论。重复执行应复用回执。单行配置回归可行内定位，位置不唯一或差异经过重建时放入摘要。
+2. 推送修复后确认原配置停止写入，检查 GitHub 的旧审批处理，再确认新版本并更新 `trial`。正式合并另需授权。先用同一条预检命令改为 `--target merge`，核对 Contents 写权限、受信任 CI、基线和保护规则。要求审批的分支需启用撤销过期审批或要求最近推送获批。机器人发起的未解决讨论一旦有回复也会阻止合并。
+3. 仅在获准合并该版本时改为 `merge` 并执行同一条 `run`。普通合并方法须同时满足仓库与分支规则。队列要求本机器人检查时暂停入队，因为控制器尚未提供合并组检查。核对实际合并时间与提交，入队后继续跟踪。结束时恢复 `dry_run`。删除 `trial` 会把配置模式扩展到该分支的所有符合条件的 PR，须单独确认部署范围。
+
 ### 运行与恢复
 
 ```sh

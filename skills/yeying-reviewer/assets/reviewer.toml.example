@@ -26,6 +26,10 @@ checks = { "check" = 15368 }
 # Optional. Split only at file boundaries. Each pass must still fit max_bytes.
 batch_bytes = 0
 
+# Pin the entire trial to one PR and two authorized full SHAs.
+# Without trial, the configured mode applies to ALL eligible PRs on the branch.
+# trial = { number = 7, base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+
 # Local invariants for non-secret settings in existing JSON or TOML files.
 # contracts = [{ path = "config.json", key = ["payments", "deduplicate"], equals = true, severity = "P0" }]
 

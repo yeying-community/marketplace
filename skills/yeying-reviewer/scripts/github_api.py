@@ -92,8 +92,40 @@ def send(token, url, method="GET", body=None):
         raise Stop("GitHub 响应不确定，需回读") from exc
 
 
+def token_permissions(mode, read_protection, merge=False):
+    write = mode != "dry_run"
+    permissions = {
+        "metadata": "read",
+        "contents": "write" if merge else "read",
+        "pull_requests": "write" if write else "read",
+        "statuses": "read",
+        "checks": "write" if write and not merge else "read",
+    }
+    if read_protection:
+        permissions["administration"] = "read"
+    return permissions
+
+
+def check_grants(repo, grants, report):
+    target = report["target"]
+    require(repo["mode"] == "dry_run" and target in ("review", "merge"), "预检必须使用只读身份")
+    require(repo.get("auth") == "app", "试写需要独立 GitHub App，当前为匿名只读")
+    trial = repo.get("trial")
+    require(trial and trial["number"] == report["number"], "请先在 trial 固定测试 PR 编号、基线和提交")
+    expected = token_permissions("review", repo["read_protection"])
+    if target == "merge":
+        require(repo["checks"] and repo["read_protection"], "合并需指定 CI 来源并开启保护规则读取")
+        expected["contents"] = "write"
+    report["missing_permissions"] = [
+        f"{key}={level}"
+        for key, level in expected.items()
+        if grants.get(key) != level and not (level == "read" and grants.get(key) == "write")
+    ]
+    require(not report["missing_permissions"], "App 安装权限不足")
+
+
 class GitHub:
-    def __init__(self, repo, merge=False):
+    def __init__(self, repo, merge=False, *, probe=None):
         self.repo = repo
         self.root = API + "/repos/" + repo["name"]
         if repo.get("auth") == "public":
@@ -113,16 +145,9 @@ class GitHub:
             "仓库安装身份不匹配或已停用",
         )
         require(not merge or repo["mode"] == "merge", "未授权合并")
-        write = repo["mode"] != "dry_run"
-        permissions = {
-            "metadata": "read",
-            "contents": "write" if merge else "read",
-            "pull_requests": "write" if write else "read",
-            "statuses": "read",
-            "checks": "write" if write and not merge else "read",
-        }
-        if repo["read_protection"]:
-            permissions["administration"] = "read"
+        if probe is not None:
+            check_grants(repo, installation.get("permissions", {}), probe)
+        permissions = token_permissions(repo["mode"], repo["read_protection"], merge)
         result = send(
             token,
             API + f"/app/installations/{installation['id']}/access_tokens",
@@ -186,6 +211,9 @@ class GitHub:
         return result["data"]
 
     def discover(self):
+        if self.repo.get("trial"):
+            # Do not enumerate unrelated PRs during an operator-scoped trial.
+            return [self.repo["trial"]["number"]]
         base = quote(self.repo["base_branch"], safe="")
         return [
             p["number"]
@@ -264,8 +292,15 @@ def eligible(repo, pr):
 
 
 def current(api, number, version=None):
+    trial = api.repo.get("trial")
+    require(not trial or number == trial["number"], "PR 不在试运行范围")
     pr = api.get(f"/pulls/{number}")
     require(pr["number"] == number and eligible(api.repo, pr), "跳过草稿、已关闭、自审或目标不匹配的 PR")
+    if trial:
+        require(
+            (pr["base"]["sha"], pr["head"]["sha"]) == (trial["base"], trial["head"]),
+            "试运行基线或提交已变化，需重新确认范围",
+        )
     if version:
         require(
             (pr["base"]["sha"], pr["head"]["sha"], pr["head"]["repo"]["id"], pr["head"]["ref"])

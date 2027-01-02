@@ -14,10 +14,11 @@ from pathlib import Path
 
 from contracts import validate_contracts
 from controller import run_pr
-from github_api import GitHub, RateLimit, private
+from gates import preflight
+from github_api import GitHub, RateLimit, current, private
 from ledger import Ledger
 from model_client import Client
-from review_core import Stop, positive, require, valid_path
+from review_core import Stop, positive, require, sha, valid_path
 
 ERRORS = (Stop, OSError, ValueError, TypeError, LookupError, sqlite3.Error, subprocess.SubprocessError)
 DEFAULT = "~/.config/yeying-reviewer/reviewer.toml"
@@ -59,6 +60,7 @@ def repositories(path):
             "contracts": [],
             "batch_bytes": 0,
             "verifier": None,
+            "trial": None,
         }
         required = {
             "name",
@@ -115,6 +117,15 @@ def repositories(path):
             and 1024 <= repo["max_bytes"] <= 500000,
             "规则路径或输入限额无效",
         )
+        trial = repo["trial"]
+        if trial is not None:
+            require(
+                isinstance(trial, dict)
+                and trial.keys() == {"number", "base", "head"}
+                and positive(trial["number"])
+                and sha(trial["base"]) != sha(trial["head"]),
+                "试运行必须指定 PR 正整数编号与不同的完整 base 和 head SHA",
+            )
         validate_client(repo)
         require(
             type(repo["batch_bytes"]) is int and 0 <= repo["batch_bytes"] <= repo["max_bytes"],
@@ -141,19 +152,30 @@ def failure(exc, ledger):
 
 def tick(repo, args, ledger):
     ledger.ready()
+    if args.action == "preflight":
+        report = {"number": args.number, "target": args.target}
+        try:
+            preflight(GitHub(repo, probe=report), report)
+        except ERRORS as exc:
+            print(ledger.log(repo, failure(exc, ledger), report))
+            return 1
+        print(ledger.log(repo, "试运行只读预检通过，未执行写入", report))
+        return 0
     api = GitHub(repo)
     if args.action == "doctor":
         Client(repo).doctor()
         if repo.get("verifier"):
             Client(repo | repo["verifier"]).doctor()
         numbers = api.discover()
+        if repo["trial"]:
+            current(api, numbers[0])
         print(ledger.log(repo, f"客户端与仓库检查通过，发现 {len(numbers)} 个候选 PR", {}))
         return 0
     if args.number:
         numbers = [args.number]
     else:
         numbers = api.discover()
-        if repo["mode"] != "dry_run":
+        if repo["mode"] != "dry_run" and not repo.get("trial"):
             numbers.extend(r["number"] for r, _ in ledger.pending(repo["id"]))
     if not numbers:
         print(ledger.log(repo, "没有待处理的 PR", {}))
@@ -182,12 +204,20 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT)
-    parser.add_argument("action", choices=["doctor", "preview", "run", "status", "recover", "explain"])
+    parser.add_argument(
+        "action", choices=["preflight", "doctor", "preview", "run", "status", "recover", "explain"]
+    )
     parser.add_argument("--repo")
+    parser.add_argument("--target", choices=["review", "merge"])
     parser.add_argument("--version")
     parser.add_argument("--number", type=int)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.action == "preflight":
+        if not (args.repo and args.number and args.target):
+            parser.error("preflight 需要 --repo、--number 和 --target review|merge")
+    elif args.target:
+        parser.error("--target 仅用于 preflight")
     if args.action in ("preview", "recover") and not (args.repo and args.number):
         parser.error("preview/recover 需要 --repo 和 --number")
     if args.number is not None and not (args.repo and args.number > 0):
@@ -229,7 +259,7 @@ def main():
         return 0
     rc = 0
     for repo in repos:
-        if args.dry_run or args.action in ("preview", "recover"):
+        if args.dry_run or args.action in ("preview", "recover", "preflight"):
             repo["mode"] = "dry_run"
         try:
             rc |= tick(repo, args, ledger)

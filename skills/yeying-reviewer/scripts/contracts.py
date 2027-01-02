@@ -3,7 +3,7 @@
 import json
 import tomllib
 
-from review_core import Stop, clean, digest, require, valid_path
+from review_core import Stop, clean, digest, locations, require, valid_path
 
 
 def validate_contracts(items):
@@ -70,11 +70,21 @@ def reproduce(api, report, files):
         if not removed and matches(read(report["head"], path), rule):
             continue
         field = clean(" / ".join(rule["key"]))
+        side, line = "FILE", 0
+        # Only an unambiguous, original single-line edit can be attributed to a field.
+        if (
+            not removed
+            and not item.get("rebuilt")
+            and (item.get("additions"), item.get("deletions")) in {(1, 0), (0, 1), (1, 1)}
+        ):
+            points = locations(item["patch"], item["additions"], item["deletions"])
+            if len({n for _, n in points}) == 1:
+                side, line = max(points)  # Prefer the new line for a replacement.
         finding = {
             "path": item["filename"],
             "severity": rule["severity"],
-            "side": "FILE",
-            "line": 0,
+            "side": side,
+            "line": line,
             "title": "本地配置约束失效",
             "trigger": f"读取 {clean(path)} 的 {field}",
             "evidence": "共同祖先中的字段符合约束，当前提交"

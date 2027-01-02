@@ -99,6 +99,9 @@ class Ledger:
     def log(self, repo, status, report):
         fields = (
             "number",
+            "target",
+            "missing_permissions",
+            "queue_enabled",
             "base",
             "head",
             "ancestor",
