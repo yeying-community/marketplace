@@ -472,16 +472,18 @@ def validate_agent_result(
             raise ScopeError("Provider evidence outside the scanned assignment")
     if strict_scope and provider_universe is not None:
         outside = provider_universe - inventory
-        for text in [value["summary"], *value["search_queries"]]:
+        for text in [scope_prose(value["summary"]), *value["search_queries"]]:
             if not isinstance(text, str) or any(provider_token_present(text, provider) for provider in outside):
                 raise ScopeError("Search or summary references a provider outside the current assignment")
         for source in value["sources"]:
-            if any(
-                isinstance(source.get(field), str)
-                and any(provider_token_present(source[field], provider) for provider in outside)
-                for field in ("url", "claim")
-            ):
-                raise ScopeError("Provider evidence cites a provider outside the current assignment")
+            for field in ("url", "claim"):
+                text = source.get(field)
+                if not isinstance(text, str) or not text.strip():
+                    raise ScopeError(f"Provider evidence requires a non-empty {field}")
+                if field == "claim":
+                    text = scope_prose(text)
+                if any(provider_token_present(text, provider) for provider in outside):
+                    raise ScopeError("Provider evidence cites a provider outside the current assignment")
     if not set(value["providers"]).issubset(value["scanned_providers"]):
         raise CycleError("Every changed provider must appear in scanned_providers")
     outcome = value["outcome"]
@@ -711,6 +713,25 @@ def check_weekly_migration(previous: str, updated: str, version: str, providers:
         raise ScopeError("Migration provider IDs differ from the reviewed snapshot")
 
 
+PROTOCOL_NAME = r"(?:OpenAI[ \t]+(?:Chat[ \t]+Completions|Responses)|Anthropic[ \t]+Messages|Responses)"
+COMPATIBLE_PROTOCOLS = re.compile(
+    r"(?:(?:支持|兼容)[ \t]*|\b(?:supports?|compatible with)[ \t]+)"
+    rf"{PROTOCOL_NAME}(?:[ \t]*(?:、|,|和|及|and\b)[ \t]*{PROTOCOL_NAME})*"
+    r"(?![a-z0-9_/-]|\.[a-z0-9])",
+    re.IGNORECASE,
+)
+REPLACEMENT_MODEL = re.compile(
+    r"(?:(?:迁移至|迁移到|替换为)[ \t]*|\b(?:migrate to|replace with)[ \t]+)"
+    r"[a-z][a-z0-9]*(?=-[a-z]*[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*(?![a-z0-9_/-]|\.[a-z0-9]))",
+    re.IGNORECASE,
+)
+
+
+def scope_prose(text: str) -> str:
+    """Ignore compatibility labels and versioned replacement prefixes only in prose."""
+    return REPLACEMENT_MODEL.sub(" ", COMPATIBLE_PROTOCOLS.sub(" ", text))
+
+
 def provider_token_present(text: str, provider: str) -> bool:
     # Provider IDs also occur as the registrable label in official hostnames.
     return re.search(rf"(?<![a-z0-9_]){re.escape(provider)}(?![a-z0-9_])", text, re.IGNORECASE) is not None
@@ -734,9 +755,10 @@ def check_scoped_reference_changes(
         for line in diff.splitlines():
             if not line.startswith("+") or line.startswith("+++"):
                 continue
+            content = line if detect_unknown_test_ids else scope_prose(line)
             known_references = {
                 provider for provider in outside
-                if provider_token_present(line, provider)
+                if provider_token_present(content, provider)
             }
             references = set(provider_field.findall(line)) if detect_unknown_test_ids else set()
             for provider in known_references | references:

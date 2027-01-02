@@ -79,6 +79,69 @@ class ResultValidationTests(unittest.TestCase):
             CATALOG_CYCLE.validate_agent_result(value, dry_run=True, inventory={"openai", "deepseek"})
 
 
+class ScopedEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.value = result("candidate_found")
+        self.value.update(
+            scanned_providers=["baidu", "hunyuan"], providers=["hunyuan"], models=["hy4-flash"],
+            search_queries=["baidu lifecycle", "hunyuan protocols"],
+            summary="hy4-flash 支持 OpenAI Chat Completions、Responses、Anthropic Messages。",
+            sources=[
+                {"provider_id": "baidu", "url": "https://cloud.baidu.com/doc/qianfan",
+                 "checked_at": "2027-01-02T00:23:23Z", "claim": "退役并建议迁移至 DeepSeek-V4.1-Flash。"},
+                {"provider_id": "hunyuan", "url": "https://cloud.tencent.com/document/product/1823/130079",
+                 "checked_at": "2027-01-02T00:25:00Z",
+                 "claim": "原生支持 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages。"},
+            ],
+        )
+
+    def validate(self):
+        return CATALOG_CYCLE.validate_agent_result(
+            self.value, dry_run=True, inventory={"baidu", "hunyuan"}, strict_scope=True,
+            provider_universe={"baidu", "hunyuan", "openai", "anthropic", "deepseek"},
+        )
+
+    def test_compatibility_and_replacement_prose_preserves_original_evidence(self):
+        original = json.dumps(self.value)
+        self.assertEqual(self.validate()["outcome"], "candidate_found")
+        self.assertEqual(json.dumps(self.value), original)
+
+    def test_prose_exceptions_do_not_apply_to_queries_or_structured_ids(self):
+        for field, extra in (("search_queries", "supports OpenAI Responses"),
+                             ("search_queries", "迁移至 DeepSeek-V4.1-Flash"),
+                             ("scanned_providers", "openai"), ("providers", "deepseek")):
+            with self.subTest(field=field, extra=extra), self.assertRaises(CATALOG_CYCLE.ScopeError):
+                self.value[field].append(extra)
+                self.validate()
+            self.value[field].pop()
+        self.value["sources"][0]["provider_id"] = "deepseek"
+        with self.assertRaises(CATALOG_CYCLE.ScopeError):
+            self.validate()
+
+    def test_independent_references_and_external_sources_still_block(self):
+        for extra in ("另查 OpenAI Responses 定价", "也核验了 Anthropic", "迁移至 deepseek.com",
+                      "迁移至 deepseek-v4.example", "支持 OpenAI Responses/pricing",
+                      "迁移至 DeepSeek-V4.1-Flash 后查询 deepseek 的文档"):
+            self.value["sources"][0]["claim"] = "兼容 OpenAI Responses。" + extra
+            with self.subTest(extra=extra), self.assertRaises(CATALOG_CYCLE.ScopeError):
+                self.validate()
+        self.value["sources"][0].update(claim="supports OpenAI Responses", url="https://docs.anthropic.com/models")
+        with self.assertRaises(CATALOG_CYCLE.ScopeError):
+            self.validate()
+
+    def test_malformed_scoped_sources_fail_closed(self):
+        for field in ("claim", "url"):
+            source = self.value["sources"][0]
+            original = source.pop(field)
+            with self.subTest(missing=field), self.assertRaises(CATALOG_CYCLE.ScopeError):
+                self.validate()
+            for invalid in (None, [], 42, " "):
+                source[field] = invalid
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(CATALOG_CYCLE.ScopeError):
+                    self.validate()
+            source[field] = original
+
+
 class CatalogPromptContractTests(unittest.TestCase):
     def test_provider_token_detection_covers_official_domain_labels(self):
         self.assertTrue(CATALOG_CYCLE.provider_token_present("https://docs.anthropic.com/models", "anthropic"))
@@ -692,6 +755,17 @@ Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(json.dumps(
                 assigned_providers={"openai"},
                 changed_providers={"openai"},
             )
+
+    def test_compatibility_prose_is_allowed_in_records_only(self):
+        work, version = self.scoped_candidate()
+        start = CATALOG_CYCLE.git(work, "rev-parse", "HEAD")
+        record = next((work / CATALOG_CYCLE.RECORDS).glob("*.md"))
+        record.write_text("支持 Anthropic Messages，旧型号建议迁移至 DeepSeek-V4.1-Flash。\n")
+        CATALOG_CYCLE.stage_catalog(work, start, version, assigned_providers={"openai"}, changed_providers={"openai"})
+        test = work / CATALOG_CYCLE.MODEL_DIR / "provider_openai_test.go"
+        test.write_text("package model\n// supports Anthropic Messages\n")
+        with self.assertRaisesRegex(CATALOG_CYCLE.ScopeError, "outside the current assignment: anthropic"):
+            CATALOG_CYCLE.stage_catalog(work, start, version, assigned_providers={"openai"}, changed_providers={"openai"})
 
     def test_weekly_scope_rejects_verification_record_referencing_another_day(self):
         work, version = self.scoped_candidate()
