@@ -59,6 +59,8 @@ def add_commands(subparsers) -> None:
     follow = subparsers.add_parser("execution-follow-up", help="用常规令牌设置跟进，不改变工作流或批准关卡")
     for name in ("task-id", "revision", "follow-up-version", "owner-id"):
         follow.add_argument("--" + name, type=int, required=True)
+    follow.add_argument("--returned-proposal-id", type=int, help="新建退回跟进时指定被退回的结构化方案编号")
+    follow.add_argument("--gate-revision", type=int, help="与退回方案编号配套的当前关卡修订号")
     for name in ("reason", "next-action", "resume-when"):
         follow.add_argument("--" + name, required=True)
     follow.add_argument("--review-at", required=True, help="带秒和时区的 ISO 8601 复查时间")
@@ -91,7 +93,18 @@ def revision_request(solution: dict) -> dict | None:
 
 
 def _follow_up(value: Any) -> dict | None:
-    return None if value is None else _fields(value, FOLLOW_UP_FIELDS)
+    if value is None:
+        return None
+    result = _fields(value, FOLLOW_UP_FIELDS)
+    if "returned_proposal" in value:
+        ref = _fields(value["returned_proposal"], ("proposal_id", "gate_revision", "proposal_version"))
+        version = ref.get("proposal_version")
+        if (not isinstance(version, str) or not re.fullmatch("[a-f0-9]{16}", version)
+                or any(type(ref.get(k)) is not int or ref[k] <= 0 for k in ("proposal_id", "gate_revision"))
+                or type(value.get("proposal_changed")) is not bool):
+            raise ReviewError("退回跟进来源无效，请用 execution-review 重新读取")
+        result.update(returned_proposal=ref, proposal_changed=value["proposal_changed"])
+    return result
 
 
 def _delivery_fields(obj: dict, key: str, allowed: tuple[str, ...]) -> dict:
@@ -135,6 +148,8 @@ def review_view(data: Any, task_id: int) -> dict:
     gates = _fields(review.get("gates"), ("solution", "deployment", "acceptance"))
     result["gates"] = {name: _fields(item, GATE_FIELDS) for name, item in gates.items()}
     request = revision_request(gates.get("solution", {}))
+    if gates.get("solution", {}).get("can_link_follow_up") is True:
+        result["gates"]["solution"]["can_link_follow_up"] = True
     if request:
         result["gates"]["solution"]["revision_request"] = request
     evidence = review.get("evidence")
@@ -344,6 +359,10 @@ def follow_up_request(args: argparse.Namespace) -> dict:
     if args.follow_up_version < 0:
         raise ReviewError("跟进版本不能为负数")
     change = {"action": "set", "owner_id": positive(args.owner_id), "review_at": args.review_at}
+    if args.returned_proposal_id is not None or args.gate_revision is not None:
+        if not all(type(n) is int and n > 0 for n in (args.returned_proposal_id, args.gate_revision)):
+            raise ReviewError("请同时提供正整数 --returned-proposal-id 和 --gate-revision")
+        change["returned_proposal"] = {"proposal_id": args.returned_proposal_id, "gate_revision": args.gate_revision}
     for key in ("reason", "next_action", "resume_when"):
         text = getattr(args, key).strip()
         if not text or len(text) > 500:
@@ -365,4 +384,9 @@ def follow_up_result(data: Any, payload: dict) -> dict:
             or data["follow_up"].get("task_revision") != payload["revision"]
             or data["follow_up"].get("owner_id") != payload["change"]["owner_id"]):
         raise ReviewError("跟进回执与请求不一致，请先用 execution-review 重新读取")
-    return {"task_id": payload["task_id"], "version": data["version"], "follow_up": _follow_up(data["follow_up"])}
+    follow = _follow_up(data["follow_up"])
+    ref = payload["change"].get("returned_proposal")
+    if ref and (follow.get("proposal_changed") is not False or
+                any(follow.get("returned_proposal", {}).get(k) != v for k, v in ref.items())):
+        raise ReviewError("退回跟进回执与请求不一致，请先用 execution-review 重新读取")
+    return {"task_id": payload["task_id"], "version": data["version"], "follow_up": follow}

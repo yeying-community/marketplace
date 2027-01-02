@@ -214,6 +214,8 @@ For automation-managed tasks, follow [references/execution-api.md](references/ex
 
 用户授权安排跟进且具备权限时，使用常规项目令牌调用 `execution-follow-up`。同时携带刚读到的任务修订和跟进版本，明确跟进人、原因、下一步、带时区复查时间与恢复条件。跟进不改变任务状态或执行权限。写入超时或遇到冲突先回读，禁止直接换成新版本覆盖他人的处理。人工跟进、结束跟进和审批保留给网页登录的实际用户。只在有新决策、证据变化或需要人处理时反馈，避免把工作台、历史事件和原始日志复制到评论。字段及示例见[执行接口](references/execution-api.md)。
 
+针对退回方案新建跟进时，用 `execution-review --profile project` 核实 `gates.solution.can_link_follow_up`，同时传入 `--returned-proposal-id` 和当前 `--gate-revision`。若原跟进提示 `proposal_changed`，请跟进人核对来源版本，禁止自动结束或移到新版。
+
 ### 核对交付证据
 
 从同一份 `execution-review` 的 `review` 读取交付目标、`tester_required` 和 `evidence.<kind>.facts`。在 Tester 批次开始前私下保存这份完整 JSON，供受信任的回传环境核对，禁止给旧报告换版本。用 `github_sync` 区分排队、重试和未核实的历史结果。需要主动重查时以 `--profile project` 读取，确认 `permissions.sync_github` 后将该次 `revision` 传给 `execution-sync`。成功只表示排队。超时或版本冲突先回读，禁止去掉版本或自动替换版本重试。

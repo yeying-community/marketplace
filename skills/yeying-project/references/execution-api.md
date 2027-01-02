@@ -89,6 +89,20 @@ python3 scripts/project_api.py execution-review --task-id 123 --profile project
 
 跟进人、原因、下一步和恢复条件必填，三个文本字段分别最多 500 字。复查时间须包含秒与时区，由服务端判定未来时刻。成功时 `version` 增一，任务修订不变。再次更新或结束后版本不会归零。遇到响应丢失、版本冲突或回执不匹配先回读，确认同一内容是否已落库。出现 `stale` 时核对新目标，出现 `needs_reassignment` 时请负责人重新指派。暂停期间自动化写入被拒绝。人写的跟进只能由实际负责人修改，有权限的实际用户可以在网页记录处理结果。此命令只发送 `action=set`，不会审批、恢复、重新执行、自动到期处理或发评论。
 
+### 关联退回的方案
+
+经授权需要单独安排补充工作时，先用 `execution-review --profile project` 核对当前任务。只有 `review.gates.solution.can_link_follow_up=true` 且没有待处理跟进时才使用两个可选参数。从同一响应取出退回的方案编号 `proposal_id` 和当前方案关卡的 `revision`。改派后关卡修订可能高于作出退回决定时的 `decision_revision`。
+
+```bash
+pyenv exec python3 scripts/project_api.py execution-follow-up \
+  --task-id 123 --revision 4 --follow-up-version 0 --owner-id 7 \
+  --returned-proposal-id 23 --gate-revision 6 \
+  --reason "退回意见要求补充停止条件" --next-action "核对阈值并提交修订方案" \
+  --resume-when "修订方案已重提" --review-at "2030-01-02T14:00:00+08:00"
+```
+
+工具核对回执中的 `follow_up.returned_proposal`，失败时先回读。后续编辑保留来源，省略这两个参数。`proposal_changed=true` 表示原方案已更新，跟进人需核对是否已处理。新方案仍须独立审核。只需修订方案时，直接按[修订流程](lifecycle.md#恢复退回版本并逐项回应)处理。
+
 ## 执行顺序
 
 1. `execution-one --task-id` 使用 Agent 令牌读取任务、正文、工作流、附件、匹配任务的对话及执行详情。先确认目标、验收、风险和必要人工决定，记录当前修订。

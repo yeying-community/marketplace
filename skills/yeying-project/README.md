@@ -80,6 +80,8 @@ Use `execution-inbox --project-id 8 --filter solution_mine` for proposals waitin
 
 With the appropriate project or task role, `execution-follow-up` can set one assignment using both the task revision and follow-up version. Include the owner, reason, next action, a time with an explicit offset, and the condition for resuming. Re-read on conflict or uncertain delivery. Approvals, changes to human-authored assignments and resolution require a signed-in person. See the [execution contract](references/execution-api.md) for examples.
 
+Use `--returned-proposal-id` and `--gate-revision` together to link a new assignment to a rejected proposal. After resubmission, `proposal_changed` prompts the owner to check the original assignment.
+
 After linking a PR, re-read the review for the new revision, GitHub queue state, required Tester suite and evidence counts. When `review.permissions.sync_github` is true for the regular profile, `execution-sync --task-id 123 --revision 6` queues a check for the reviewed revision. Re-read on conflicts.
 
 ## Execution budgets and local stopping

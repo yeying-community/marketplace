@@ -392,6 +392,39 @@ class ProjectReviewTest(unittest.TestCase):
         self.assertEqual(result["version"], 1)
         self.assertEqual(result["task_id"], 12)
 
+    def test_follow_up_binds_the_current_gate_and_exposes_only_the_verified_source(self):
+        args = self.follow_options() + ["--returned-proposal-id", "23", "--gate-revision", "6"]
+        ref = {"proposal_id": 23, "gate_revision": 6}
+        stored = dict(ref, proposal_version="a"*16)
+        follow = {"task_revision": 4, "owner_id": 7, "returned_proposal": dict(stored, extra="private-value"),
+                  "proposal_changed": False}
+        call, result = self.invoke(args, {"version": 1, "follow_up": follow})
+        self.assertEqual(call.call_args.args[3]["change"]["returned_proposal"], ref)
+        self.assertEqual(result["follow_up"]["returned_proposal"], stored)
+        snapshot = self.snapshot()
+        snapshot["review"]["gates"]["solution"].update(can_link_follow_up=True, status="rejected")
+        _, result = self.invoke(["execution-review", "--task-id", "12", "--profile", "project"], snapshot)
+        self.assertTrue(result["review"]["gates"]["solution"]["can_link_follow_up"])
+        snapshot["review"]["follow_up"] = dict(follow, proposal_changed=True)
+        snapshot["review"]["gates"]["solution"].update(can_link_follow_up=False, status="pending")
+        _, result = self.invoke(["execution-review", "--task-id", "12"], snapshot)
+        self.assertTrue(result["review"]["follow_up"]["proposal_changed"])
+        self.assertNotIn("can_link_follow_up", result["review"]["gates"]["solution"])
+        for change in [{"proposal_changed": True}, {"proposal_changed": 1},
+                       {"returned_proposal": dict(stored, gate_revision=5)},
+                       {"returned_proposal": dict(stored, proposal_id=24)},
+                       {"returned_proposal": dict(stored, proposal_version="old")}]:
+            call, error = self.invoke(args, {"version": 1, "follow_up": {**follow, **change}}, False)
+            self.assertEqual(call.call_count, 1)
+            self.assertIn("execution-review", error)
+
+    def test_rejected_proposal_follow_up_requires_both_identifiers_before_writing(self):
+        for extra in [["--gate-revision", "1"], ["--returned-proposal-id", "23"],
+                      ["--returned-proposal-id", "23", "--gate-revision", "0"]]:
+            call, error = self.invoke(self.follow_options() + extra, {}, False)
+            call.assert_not_called()
+            self.assertIn("--gate-revision", error)
+
     def test_invalid_follow_up_is_rejected_before_any_network_request(self):
         for option, value in (("--owner-id", "0"), ("--task-id", "-1"), ("--revision", "0"),
                               ("--follow-up-version", "-1"), ("--reason", " "), ("--next-action", "x" * 501),
