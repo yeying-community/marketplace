@@ -80,6 +80,7 @@ yeying-<scope>
 | [`yeying-developer`](../skills/yeying-developer/README_CN.md) | 从 Project 需求评审和可审计方案出发，先提交并通过受影响项目的设计文档 PR，再推进实现、测试、Project 证据和功能 PR 交付 |
 | `yeying-warehouse` | 按统一契约推进 Warehouse Tool 化、MCP 接入和 Agent 编排 |
 | `yeying-github` | 为个人 `main` 到社区 `upstream/main` 的 PR 采集发布前审查证据、读取反馈与 CI 状态，并按既有配置发布和管理 PR |
+| [`yeying-reviewer`](../skills/yeying-reviewer/README_CN.md) | 监控上游开放 PR，使用 Codex 或 Claude 分级评审，按仓库授权发布意见、检查并等待受保护的合并 |
 | [`yeying-router`](../skills/yeying-router/README_CN.md) | 手动或定期核验供应商模型目录，生成增量快照和版本化 migration，测试通过后用 `yeying-github` 提交 PR |
 | [`yeying-deployer`](../skills/yeying-deployer/README_CN.md) | 逐台部署社区项目日志巡检，生成本机分析报告，按配置发送飞书日报并跟踪 Project 人工审计和修复任务 |
 

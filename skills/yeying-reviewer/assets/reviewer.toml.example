@@ -1,0 +1,40 @@
+# Copy to ~/.config/yeying-reviewer/reviewer.toml with mode 0600.
+# Replace every example identity and the immutable image ID before use.
+[[repositories]]
+name = "example-org/sample"
+id = 123456
+base_branch = "main"
+mode = "dry_run"
+app_id = 123
+installation_id = 456
+bot_id = 789
+key = "~/.config/yeying-reviewer/app.pem"
+read_protection = false
+engine = "codex"
+model = "gpt-5.4"
+image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+network = "reviewer-internal"
+gateway_name = "reviewer-gateway"
+gateway_ip = "172.28.0.2"
+gateway_port = 8080
+max_bytes = 96000
+rules = ["CONTRIBUTING.md"]
+policy = "v1"
+merge_method = "squash"
+checks = { "check" = 15368 }
+
+# Optional. Split only at file boundaries. Each pass must still fit max_bytes.
+batch_bytes = 0
+
+# Local invariants for non-secret settings in existing JSON or TOML files.
+# contracts = [{ path = "config.json", key = ["payments", "deduplicate"], equals = true, severity = "P0" }]
+
+# Optional second client. Authorize its data access separately. No fallback.
+# [repositories.verifier]
+# engine = "claude"
+# model = "approved-verifier"
+# image = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# network = "verifier-internal"
+# gateway_name = "verifier-gateway"
+# gateway_ip = "172.29.0.2"
+# gateway_port = 8080

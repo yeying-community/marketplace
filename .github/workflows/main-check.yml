@@ -26,3 +26,5 @@ jobs:
         run: python3 -m unittest discover -s skills/yeying-developer/tests -v
       - name: Test yeying-project lifecycle and execution
         run: python3 -m unittest discover -s skills/yeying-project/tests -v
+      - name: Test yeying-reviewer decisions and recovery
+        run: python3 -m unittest discover -s skills/yeying-reviewer/tests -v

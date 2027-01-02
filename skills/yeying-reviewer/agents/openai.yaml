@@ -1,0 +1,4 @@
+interface:
+  display_name: "YeYing Reviewer"
+  short_description: "巡检 GitHub 上游 PR、分级评审并跟踪受保护的合并"
+  default_prompt: "使用 $yeying-reviewer 只读预览授权仓库的开放 PR，列出 P0、P1、P2 和未满足的合并条件。"
