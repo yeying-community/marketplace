@@ -1,6 +1,6 @@
 # Router catalog server operations
 
-Follow the [installation guide](../README.md) or [中文安装手册](../README_CN.md) for the initial checkout, account permissions and cron entry. The Skill is self-contained. Run one scheduler for the contributor fork and keep its checkout dedicated to this task. The process needs no production database, deployment access or notification webhook.
+Follow the [installation guide](../README.md) or [中文安装手册](../README_CN.md) for the initial checkout, account permissions and cron entry. The Skill is self-contained. Run one scheduler per configuration and keep its checkout dedicated to this task. The process needs no production database, deployment access or notification webhook.
 
 ## Search gateway
 
@@ -47,6 +47,8 @@ python3 "$skill/scripts/catalog_cycle.py" --config "$config" status
 Rehearsal invokes the model in read-only mode against a temporary clone of local `main`. It writes private receipts without fetching, committing or calling GitHub delivery. Confirm the configured checkout represents the intended local catalog.
 
 In [weekly mode](../README.md#weekly-coverage), inspect `provider_plan.selected` against the receipt's scanned IDs and sources. A week is complete only when successful live receipts cover all seven assignments. A group with no providers skips the model and writes a `skipped` receipt. Review any `removed` or `deferred` IDs. Weekly delivery requires the new snapshot and the single appended main migration to match the reported changed providers. Use a direct `upsertProviderMigrationProvidersWithDB` call with literal IDs. Leave the previous migrations intact.
+
+For host-specific coverage, configure `provider_scope` as described in [provider scope and dual-host operation](provider-scope-and-dual-host.md). `doctor` and `plan` validate IDs against the current local catalog before a cycle. Compare their scope digest with the cycle receipt when checking deployments. A weekly state file is bound to its original scope for that week. If a host already has weekly state from an earlier installation or a different scope, give that controller a fresh `state_dir` before enabling the new assignment. Keep each host's state directory and lock file separate even when both publish through the same contributor fork. When moving state, update any wrapper, Git `includeIf.gitdir` rule, sandbox mount or report reader tied to the previous runs directory. Check the scheduler's time zone. On a UTC cron daemon with no `CRON_TZ` support, use 03:00 UTC for 11:00 Shanghai and 15:00 UTC for 23:00 Shanghai.
 
 For an authorized live run execute `bash "$skill/scripts/catalog-scheduled.sh" "$config"`. The equivalent direct entry is `python3 "$skill/scripts/catalog_cycle.py" --config "$config" run`. It refreshes both remotes in an independent clone, fast-forwards to the contributor's current `origin/main` and prepares at most one candidate. The original checkout and its refs stay intact. Set Git identity at account level so the temporary clone inherits it.
 

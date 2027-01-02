@@ -43,7 +43,7 @@ git -C ~/code/router-catalog var GIT_AUTHOR_IDENT
 | --- | --- |
 | `schema_version` | 必填，当前为 `1` |
 | `router_repo` | 专用仓库根目录，要求干净的 `main`、个人 `origin` 和社区 `upstream` |
-| `provider_scope` | 可选，填写不重复的规范 provider ID 列表。省略时保持全目录行为，见[供应商范围](references/provider-scope-and-dual-host.md) |
+| `provider_scope` | 可选，填写非空、不重复且存在于当前 Router 目录中的规范 provider ID 列表。省略时保持全目录行为，见[供应商范围](references/provider-scope-and-dual-host.md) |
 | `provider_rotation` | 默认 `all`，作用于配置范围内的供应商。设为 `weekly` 后，每次仅核验上海时间当天的一组 |
 | `state_dir`、`lock_file` | 仓库外的私有回执目录和非阻塞锁。目录权限为 `0700` |
 | `codex_command`、`codex_home` | 用 `command -v codex` 确认实际执行路径。私有 `CODEX_HOME` 目录权限为 `0700`，包含两个 Skill、模型认证和 MCP 设置 |
@@ -82,13 +82,13 @@ python3 scripts/catalog_cycle.py status
 
 ### 供应商范围与双机部署
 
-`provider_scope` 可为每台主机指定 provider ID 白名单，`all` 和 `weekly` 只作用于该范围。国内与非国内初始分组、两台主机的共享 Fork 调度、发布竞争保护和恢复步骤见[供应商范围与双机运行](references/provider-scope-and-dual-host.md)。
+`provider_scope` 可为每台主机指定 provider ID 白名单，`all` 和 `weekly` 只作用于该范围。`doctor`、`plan`、运行回执和 `status` 会显示生效范围及其摘要。两台主机的私有配置、周轮换状态、回执和锁必须独立。已有周轮换状态的主机首次启用范围时，改用新的 `state_dir`。国内与非国内初始分组、共享 Fork 调度、发布竞争保护和恢复步骤见[供应商范围与双机运行](references/provider-scope-and-dual-host.md)。
 
 ### 每周覆盖一次
 
 在私有配置中加入 `"provider_rotation": "weekly"`。用 `plan` 查看周一到周日的分组和当天的 `selected`，无需调用模型。每家供应商每周只分配一天，每天的家数最多相差一家，同等条件下优先分散模型较多的供应商。以 22 家为例，一天核验 4 家，其余六天各 3 家。
 
-以启动时的上海日期选组，跨午夜不换组。每周首次正式执行从更新后的目录确定本周分组，写入 `state_dir/provider-week.json`。周内重试沿用原组，新增供应商列入 `deferred`，下周纳入。预览与演练使用本地目录，不会提前固定分组。当日供应商已移除或缺少证据时停止交付。当天的 `no_change` 仅代表当组，核对整周覆盖时要检查七天的正式回执，漏跑或失败不算完成。
+以启动时的上海日期选组，跨午夜不换组。每周首次正式执行从更新后的目录确定本周分组，并将目录计数和生效范围写入 `state_dir/provider-week.json`。周内重试沿用原组。未配置范围时，新增供应商列入 `deferred`，下周纳入。配置范围后，新供应商需先分配到一台主机的名单。预览与演练使用本地目录，不会提前固定分组。当日供应商已移除或缺少证据时停止交付。当天的 `no_change` 仅代表当组，核对整周覆盖时要检查七天的正式回执，漏跑或失败不算完成。
 
 ### 配置定时执行
 

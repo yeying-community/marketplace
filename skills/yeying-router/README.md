@@ -43,7 +43,7 @@ Edit `~/.config/yeying/router/catalog.json` (mode `0600`). Each invocation reads
 | --- | --- |
 | `schema_version` | Required value `1` |
 | `router_repo` | Dedicated clean `main` checkout with contributor `origin` and community `upstream` |
-| `provider_scope` | Optional unique list of canonical provider IDs. Omit it to keep full-catalog behavior. See [provider scope](references/provider-scope-and-dual-host.md) |
+| `provider_scope` | Optional, non-empty unique list of canonical provider IDs that exist in the current Router catalog. Omit it to keep full-catalog behavior. See [provider scope](references/provider-scope-and-dual-host.md) |
 | `provider_rotation` | Defaults to `all` for the configured scope. Use `weekly` for one group per Shanghai calendar day |
 | `state_dir`, `lock_file` | Private receipts and nonblocking lock outside the checkout. Use directories with mode `0700` |
 | `codex_command`, `codex_home` | Check the executable with `command -v codex`. Private `CODEX_HOME` with mode `0700` contains both Skills, authentication and MCP settings |
@@ -80,13 +80,13 @@ The wrapper runs `python3 scripts/catalog_cycle.py --config ~/.config/yeying/rou
 
 ### Provider scopes and two hosts
 
-See [provider scope and dual-host operation](references/provider-scope-and-dual-host.md) for the optional `provider_scope` allowlist, the domestic and non-domestic assignments, shared-fork scheduling, and recovery checks. When `provider_scope` is configured, `all` and `weekly` apply only to those provider IDs.
+See [provider scope and dual-host operation](references/provider-scope-and-dual-host.md) for the `provider_scope` allowlist, the domestic and non-domestic assignments, shared-fork scheduling, and recovery checks. `doctor`, `plan`, receipts and `status` expose the active scope and digest. When `provider_scope` is configured, `all` and `weekly` apply only to those provider IDs. Keep the two hosts' private configs, weekly state, receipts and locks separate. Use a fresh `state_dir` when first enabling scope on a host with existing weekly state.
 
 ### Weekly coverage
 
 Set `"provider_rotation": "weekly"` in the private config. The `plan` command previews all seven groups and today's `selected` IDs without invoking Codex. Each provider appears once. Daily provider counts differ by at most one. The allocator distributes larger model catalogs first. For 22 providers, one day has four providers and the other six have three each.
 
-Selection uses the start date in Asia/Shanghai, including for runs that cross midnight. The first live run in a Monday-to-Sunday week records the refreshed inventory in `state_dir/provider-week.json`. Retries use the same group. Additions appear in `deferred` until next week. Preview and rehearsal use local main and never create a weekly assignment. Missing assigned providers or evidence stop delivery. A daily `no_change` applies only to that group. Check the week's live receipts to establish actual coverage. Skipped or failed days do not count as completed.
+Selection uses the start date in Asia/Shanghai, including for runs that cross midnight. The first live run in a Monday-to-Sunday week records the refreshed inventory and active scope in `state_dir/provider-week.json`. Retries use the same group. With no scope configured, new providers appear in `deferred` until next week. For scoped hosts, assign each new provider to one host explicitly. Preview and rehearsal use local main and never create a weekly assignment. Missing assigned providers or evidence stop delivery. A daily `no_change` applies only to that group. Check the week's live receipts to establish actual coverage. Skipped or failed days do not count as completed.
 
 ### Daily scheduling
 

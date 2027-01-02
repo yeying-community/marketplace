@@ -7,6 +7,7 @@
   "codex_home": "~/.codex",
   "github_config": "~/.yeying/skills/github/config.toml",
   "search_mcp_server": "replace-with-enabled-search-mcp-name",
+  "provider_rotation": "all",
   "timeout_seconds": 7200,
   "max_log_bytes": 16777216,
   "retention_runs": 60,
