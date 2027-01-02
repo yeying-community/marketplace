@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import os
 import re
 import json
 import sys
@@ -584,6 +585,14 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--config")
     status.add_argument("--include-document", action="store_true", help="同时输出核对过的本轮方案原文")
 
+    revision = sub.add_parser("proposal-revision", help="只读恢复当前退回方案与待填写的修订草稿")
+    source = revision.add_mutually_exclusive_group(required=True)
+    source.add_argument("--state", type=Path)
+    source.add_argument("--project-id", type=int, help="跨工作区读取时与 --task-id 一起指定")
+    revision.add_argument("--task-id", type=int)
+    revision.add_argument("--config")
+    revision.add_argument("--output", type=Path, help="新建仅当前用户可读写的草稿文件，默认输出 draft")
+
     approve = sub.add_parser("approve", help="只读核验 Project 人工关卡并缓存引用")
     approve.add_argument("--config")
     approve.add_argument("--state", type=Path, required=True)
@@ -681,6 +690,23 @@ def main() -> int:
             state = load_state(args.state)
             result = project_proposal.status(state, load_config(args.config), record_for(state, "solution"),
                                              args.include_document)
+        elif args.command == "proposal-revision":
+            if args.state:
+                gate.require(args.task_id is None, "使用 --state 时不要另传 --task-id")
+                state = load_state(args.state)
+            else:
+                state = {"project_id": args.project_id, "task_id": args.task_id}
+            gate.require(gate.positive(state.get("project_id")) and gate.positive(state.get("task_id")),
+                         "请使用 --state 或同时指定有效的 --project-id 和 --task-id")
+            result = project_proposal.revision(state, load_config(args.config))
+            if args.output:
+                try:
+                    with open(args.output, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
+                        json.dump(result.pop("draft"), file, ensure_ascii=False, indent=2)
+                        file.write("\n")
+                except FileExistsError as exc:
+                    raise ProjectApiError("草稿文件已存在，请指定新的 --output 路径") from exc
+                result["output"] = str(args.output)
         elif args.command == "approve":
             state = load_state(args.state)
             approval, _ = current_approval(state, load_config(args.config))

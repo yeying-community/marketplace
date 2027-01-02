@@ -172,7 +172,7 @@ def read_proposal(state: dict, config: dict, gate: dict) -> dict:
             and ref.get("submitted_revision") == detail["submitted_revision"] <= gate["revision"]
             and all(live.get(k) == gate.get(k) for k in (
                 "revision", "reviewer_id", "status", "proposal_id", "proposal_sha256", "proposal_snapshot",
-                "decided_by", "decided_at", "evidence")), "Project 方案原文或决定已变化，请重新读取")
+                "decided_by", "decided_at", "evidence", "revision_request")), "Project 方案原文或决定已变化，请重新读取")
     return document
 
 

@@ -36,6 +36,7 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `execution-daily` | `GET /api/project/execution/workbench?view=daily&project_id=…` | Regular profile, explicit project ID. One read for personal reviews, follow-ups and owned blocked tasks. Each group includes its total and up to five items. Tasks can appear in several groups. |
 | `execution-waits` | `GET /api/project/execution/workbench?view=solution_waits&project_id=…` | Regular profile, explicit project ID. Longest known wait per visible queue and paired review and revision durations from up to 200 recent events. |
 | `execution-history` | `GET /api/project/gates/history?task_id=…` | Regular profile, task visibility required. Up to 100 gate events and paired waits, omitting documents and written evidence. |
+| `project_lifecycle.py proposal-revision` | `GET` task, content, execution review and `project/gates/proposal` | Read a verified rejected version with the regular profile. The local draft retains ordered requests and leaves responses blank. |
 | `execution-review` | `GET /api/project/execution/one?task_id=…&view=review` | Restricted profile by default, explicit `--profile project` for regular credentials |
 | `execution-follow-up` | `POST /api/project/execution/followup` | Regular profile, project or task lead, set only, both revisions required |
 | `execution-one` | `GET /api/project/task/one` and `/api/project/execution/one` | Agent profile with `agent_execution` scope |

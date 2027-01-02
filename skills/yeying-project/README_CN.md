@@ -71,6 +71,8 @@ python3 scripts/project_api.py projects
 
 先升级 Project 服务和网页，参考[示例方案](references/solution.json)填写待决定事项、流程步骤、范围、风险、成本与验收。运行 `project_lifecycle.py record --kind solution --publish` 直接提交评审。用 `proposal-status` 查看退回理由，修订时补上 `revision_note`。真人作出决定后，用 `approve` 核实服务端批准的确切版本。详见[生命周期](references/lifecycle.md)。
 
+继续处理退回方案时，用 `proposal-revision --state 文件 --output 新文件` 恢复草稿。若确认人要求逐项回应，保留每条原意见，写明修改结果或保留理由及依据。按返回的 `base_revision` 重提，等待人工复审。恢复草稿不会发评论或提交决定。
+
 ## 读取审核摘要和安排跟进
 
 每天开始工作时，用 `execution-daily --project-id 8` 发一次常规项目签名请求，查看本人待审、本人跟进和本人负责的阻塞任务。每组显示总数及前五项，跨组会重复。待审先排复查逾期，再优先待审方案或阻塞任务，随后看风险和等待时间。旧服务返回普通列表时命令提示核对版本。摘要按需读取，不会自动提醒或审批。

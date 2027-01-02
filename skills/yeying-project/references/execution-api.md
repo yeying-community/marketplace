@@ -58,6 +58,8 @@ python3 scripts/project_api.py execution-history --task-id 123
 
 待提交、待审和退回的方案可带 `solution_review`，旧服务、无方案关卡或已批准时省略。使用 `action` 和 `owner_ids` 区分提交、审核、修订、改派或处理暂停和阻塞。`waiting_since` 表示该关卡的等待起点，退回后以决定时间为准。首个问题 `decision_point` 与修订说明 `revision_note` 各最多 160 字，建议 `summary` 与退回原因 `return_reason` 各最多 240 字。关卡 `revision` 独立于任务修订，列表不返回完整摘要值或原文。实际行动先核对单任务的 `next_step` 和权限。
 
+`execution-review` 中可选的 `review.gates.solution.revision_request` 只含被退回的方案编号 `proposal_id`、决定修订号 `decision_revision` 和意见数 `count`。已退回时用常规凭据运行 [proposal-revision](lifecycle.md#恢复退回版本并逐项回应)，以核对过的完整原文为准。重提待审时该引用仍指向原退回决定。
+
 `execution-review` 只发一次 GET。默认 `[agent]`，也可明确选择 `[project]`，鉴权失败不会换用更高权限重试。核对 `review.revision`、`head_sha`、`risk`、`acceptance`、`gates`、`missing`、`evidence` 和 `next_step`。遇到 `needs_reassignment` 时将改派建议交给负责人，失去权限的原确认人或跟进人无法继续处理。Agent 的 `report` 只反映本修订执行情况。预算的 `request_blockers` 约束新运行，最终验收以服务端的关卡和证据校验为准。所有 AK/SK 都不能代表人工审批。
 
 ## 核对交付和重查 GitHub

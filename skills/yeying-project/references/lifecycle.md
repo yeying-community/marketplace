@@ -80,9 +80,30 @@ python3 scripts/project_lifecycle.py proposal-status --state "$state"
 
 - 首次提交默认交给项目负责人，已有确认人时沿用。提交和重试都回读方案 ID 与完整摘要。同版重试返回 `created=false`，保留当前结论。响应丢失可重试原文件。接口缺失或回读不符时停止，不会降级到评论。
 - `wait_for_review` 表示仍待真人决定。审核人在 Project 打开方案概况和详情，核对流程、风险与成本，直接写结论依据。工具不会代审。
-- `revise` 时阅读 `evidence`，按意见修改原文件并补充 `revision_note`，再运行相同发布命令。已通过的方案必须由负责人先在网页重新发起，才能修订。
+- `revise` 时阅读 `evidence`，从退回版本恢复草稿，按意见补充 `revision_note`。已通过的方案必须由负责人先在网页重新发起，才能修订。
 - `check_version` 时加 `--include-document` 读取当前原文。跨工作区接手修订时先核对任务及内容，再向发布命令追加 `--base-revision N`，N 是刚读到的关卡 `revision`。不要用任务修订代替。确认人失去权限时由负责人在网页改派。
 - `verify_approval` 只提示下一步，仍需运行 `approve`。审批绑定方案 ID、完整 SHA-256、当前任务与人工决定。任务有变化时旧引用失效。
+
+### 恢复退回版本并逐项回应
+
+用户要求继续处理退回任务时，先核对当前任务和执行状态。用常规凭据读取，按实际路径指定新文件。
+
+```bash
+pyenv exec python3 scripts/project_lifecycle.py proposal-revision --state "$state" --output /tmp/revision-123.json
+```
+
+跨工作区可用 `--project-id 8 --task-id 123` 代替 `--state` 读取。命令核对当前任务绑定、原文摘要和决定，只接受仍被退回的结构化方案。返回 `base_revision`、原方案 ID 与摘要、退回依据、决定人及当前确认人。省略 `--output` 时结果中包含 `draft`。指定后只新建权限为 0600 的草稿文件，不覆盖旧文件，不修改生命周期记录或 Project。
+
+1. 对照原要求修改方案内容。填入本轮 `revision_note`。草稿不会沿用旧的回应或提交身份。普通退回无需增加逐项回应。
+2. 有 `revision_response` 时保留 `proposal_id`、`decision_revision` 及每个 `items[].request` 的原文和顺序。按意见修改时填 `outcome=changed`，保留原方案填 `retained`。每项用 `response` 说明变更或保留理由，`evidence` 提供可核对的字段、验收编号或文档位置，各 1 至 1000 字。依据不足先反馈缺口。不得将提交方的说明当成人工批准。
+3. 核对当前工作区已绑定同一任务。用刚读取的 `base_revision` 重提，下例假定为 6。改派可能使它大于原退回的 `decision_revision`。若提示版本变化，重新读取并比较，不能直接替换修订号重试。
+
+```bash
+pyenv exec python3 scripts/project_lifecycle.py record --state "$state" --kind solution --file /tmp/revision-123.json --publish --base-revision 6
+pyenv exec python3 scripts/project_lifecycle.py proposal-status --state "$state"
+```
+
+待审期间再编辑时用 `proposal-status --include-document` 读取当前版本，保留此前的逐项回应。再次退回后重新生成草稿，由人决定新一轮要求。
 
 ## 方案版本与独立设计 PR
 

@@ -76,6 +76,20 @@ def _fields(obj: Any, names: tuple[str, ...]) -> dict:
     return {name: obj[name] for name in names if name in obj}
 
 
+def revision_request(solution: dict) -> dict | None:
+    if "revision_request" not in solution:
+        return None
+    raw = solution["revision_request"]
+    fields = ("proposal_id", "decision_revision", "count")
+    if (not isinstance(raw, dict) or any(type(raw.get(k)) is not int or raw[k] < 1 for k in fields)
+            or raw["count"] > 12 or solution.get("proposal_mode") != "structured"
+            or solution.get("status") not in ("rejected", "pending")
+            or raw["decision_revision"] > positive(solution.get("revision"))
+            or (solution["status"] == "rejected" and raw["proposal_id"] != solution.get("proposal_id"))):
+        raise ReviewError("逐项回应要求与方案不匹配，请重新读取")
+    return _fields(raw, fields)
+
+
 def _follow_up(value: Any) -> dict | None:
     return None if value is None else _fields(value, FOLLOW_UP_FIELDS)
 
@@ -120,6 +134,9 @@ def review_view(data: Any, task_id: int) -> dict:
     ))
     gates = _fields(review.get("gates"), ("solution", "deployment", "acceptance"))
     result["gates"] = {name: _fields(item, GATE_FIELDS) for name, item in gates.items()}
+    request = revision_request(gates.get("solution", {}))
+    if request:
+        result["gates"]["solution"]["revision_request"] = request
     evidence = review.get("evidence")
     # Laravel serializes an empty PHP array as [].
     result.update(_delivery_fields(review, "github_sync", GITHUB_SYNC_FIELDS))

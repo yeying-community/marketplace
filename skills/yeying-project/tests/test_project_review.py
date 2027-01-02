@@ -372,6 +372,15 @@ class ProjectReviewTest(unittest.TestCase):
         _, result = self.invoke(["execution-review", "--task-id", "12"], response)
         self.assertEqual(result["review"]["gates"]["solution"], dict(fields, revision=3, status="pending"))
 
+    def test_review_filters_itemized_revision_reference_and_keeps_the_decision_revision(self):
+        response = self.snapshot()
+        gate = response["review"]["gates"]["solution"]
+        reference = {"proposal_id": 123, "decision_revision": 2, "count": 2}
+        gate.update(status="rejected", proposal_id=123, proposal_mode="structured",
+                    revision_request=dict(reference, extra="private-value"))
+        _, result = self.invoke(["execution-review", "--task-id", "12"], response)
+        self.assertEqual(result["review"]["gates"]["solution"]["revision_request"], reference)
+
     def test_follow_up_uses_project_profile_and_two_versions_only_sets(self):
         response = {"version": 1, "follow_up": {"task_revision": 4, "owner_id": 7, "secret": "private-value"}}
         request, result = self.invoke(self.follow_options(), response)

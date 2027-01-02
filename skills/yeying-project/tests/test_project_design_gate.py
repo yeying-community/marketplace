@@ -322,6 +322,119 @@ class DesignGateTests(unittest.TestCase):
         self.assertEqual(proposal.status(self.state, {}, first)["next_step"], "check_version")
         self.assertEqual(len(self.documents), 2)
 
+    def rejected_revision(self):
+        first, _ = self.structured()
+        self.decision("rejected", "明确回滚条件\r\n　\n  验收范围  ")
+        self.approval.update(revision_request={"proposal_id": first["proposal_id"], "decision_revision": 5, "count": 2},
+                             revision=6, reviewer_id=8)
+        return first
+
+    def test_revision_uses_the_verified_rejection_and_leaves_answers_blank(self):
+        first = self.rejected_revision()
+        before = copy.deepcopy(self.state)
+        result = proposal.revision(self.state, {})
+        self.assertEqual(self.state, before)
+        self.assertEqual((result["base_revision"], result["reviewer_id"], result["decided_by"]), (6, 8, 3))
+        self.assertEqual(result["proposal_sha256"], first["sha256"])
+        draft = result["draft"]
+        self.assertEqual(set(draft), set(document()) | {"revision_note", "revision_response"})
+        self.assertEqual(draft["revision_note"], "")
+        response = draft["revision_response"]
+        self.assertEqual(response["proposal_id"], first["proposal_id"])
+        self.assertEqual(response["decision_revision"], 5)
+        self.assertEqual(response["items"], [{"request": text, "outcome": "", "response": "", "evidence": ""}
+                                             for text in ["明确回滚条件", "验收范围"]])
+        self.assertEqual(proposal.status(self.state, {}, first)["revision_request"], self.approval["revision_request"])
+        draft.update(rollback="超限回滚", revision_note="增加阈值并保留范围")
+        response["items"][0].update(outcome="changed", response="增加停止阈值", evidence="回滚方案")
+        response["items"][1].update(outcome="retained", response="沿用灰度范围", evidence="AC-1")
+        for change in [dict(draft, revision_response=dict(response, decision_revision=6)),
+                       dict(draft, revision_response=dict(response, items=response["items"][::-1])),
+                       dict(draft, revision_response=dict(response, items=response["items"][:1])),
+                       {"revision_note": "只写了摘要"}]:
+            with self.assertRaisesRegex(gate.ProjectApiError, "逐项回应"):
+                self.structured(change, base_revision=6)
+        self.assertEqual(len(self.documents), 1)
+        revised, receipt = self.structured(draft, base_revision=6)
+        self.assertEqual(receipt["status"], "pending")
+        with self.assertRaisesRegex(gate.ProjectApiError, "只有当前被退回"):
+            proposal.revision(self.state, {})
+        with self.assertRaisesRegex(gate.ProjectApiError, "逐项回应"):
+            self.structured({"revision_note": "漏答"}, previous=revised)
+        changed = copy.deepcopy(draft)
+        changed["revision_response"]["items"][1]["evidence"] = "AC-1 和 TEST-1"
+        third, _ = self.structured(changed, previous=revised)
+        self.decision("rejected", "补充验证时间")
+        self.approval.pop("revision_request")
+        ordinary = proposal.revision(self.state, {})["draft"]
+        self.assertNotIn("revision_response", ordinary)
+        self.assertEqual(ordinary["revision_note"], "")
+        self.assertEqual(ordinary["rollback"], "超限回滚")
+        with self.assertRaisesRegex(gate.ProjectApiError, "没有要求"):
+            self.structured(draft, previous=third)
+
+    def test_incomplete_or_invented_revision_cannot_reach_the_submit_endpoint(self):
+        first = self.rejected_revision()
+        data = proposal.revision(self.state, {})["draft"]
+        data["revision_note"] = "补充"
+        response = data["revision_response"]
+        for item in response["items"]:
+            item.update(outcome="changed", response="增加阈值", evidence="回滚方案")
+        for key, value in [("request", "　"), ("request", "验收范围"), ("outcome", "approved"), ("evidence", []),
+                           ("response", "字"*1001), ("evidence", "  "), ("extra", "意外字段")]:
+            invalid = copy.deepcopy(data)
+            invalid["revision_response"]["items"][0][key] = value
+            index = 2 if key == "request" and value == "验收范围" else 1
+            with self.subTest(key=key), self.assertRaisesRegex(gate.ProjectApiError, f"第 {index} 条"):
+                self.structured(invalid, first)
+        for bad in [None, {}, dict(response, proposal_id=True), dict(response, items=[]), dict(response, extra=True)]:
+            with self.assertRaisesRegex(gate.ProjectApiError, "revision_response"):
+                self.structured(dict(data, revision_response=bad), first)
+        self.assertEqual(len(self.documents), 1)
+
+    def test_recovery_stops_on_changed_binding_invalid_request_or_racing_decision(self):
+        self.rejected_revision()
+        for change in [{"count": 3}, {"count": True}, {"decision_revision": 4}, {"proposal_id": 102}]:
+            with mock.patch.dict(self.approval["revision_request"], change), self.assertRaises(gate.ProjectApiError):
+                proposal.revision(self.state, {})
+        with mock.patch.dict(self.content, {"content": "已变更"}), self.assertRaisesRegex(gate.ProjectApiError, "任务已变化"):
+            proposal.revision(self.state, {})
+        def race(*args):
+            result = self.project(*args)
+            if "current_gate" in result:
+                result["current_gate"].pop("revision_request")
+            return result
+        with mock.patch.object(gate, "request_api", side_effect=race), self.assertRaisesRegex(gate.ProjectApiError, "重新读取"):
+            proposal.revision(self.state, {})
+
+    def test_revision_cli_reads_by_state_or_ids_without_overwriting_or_publishing(self):
+        self.rejected_revision()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            target = Path(directory) / "draft.json"
+            lifecycle.write_json(path, self.state)
+            before = path.read_bytes()
+            def invoke(*args, expected=0):
+                argv = ["lifecycle", "proposal-revision", *map(str, args)]
+                with mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as output:
+                    self.assertEqual(lifecycle.main(), expected)
+                    if not expected:
+                        return json.loads(output.call_args.args[0])
+            with mock.patch.object(proposal, "request_api") as post:
+                view = invoke("--state", path)
+                saved = invoke("--project-id", 1, "--task-id", 2, "--output", target)
+                self.assertNotIn("draft", saved)
+                self.assertEqual(view["draft"], lifecycle.read_json(target))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                target.write_text("已有草稿")
+                invoke("--state", path, "--output", target, expected=1)
+                invoke("--state", path, "--task-id", 2, expected=1)
+                invoke("--project-id", 1, expected=1)
+                invoke("--project-id", 3, "--task-id", 2, expected=1)
+                post.assert_not_called()
+            self.assertEqual(target.read_text(), "已有草稿")
+            self.assertEqual(path.read_bytes(), before)
+
     def test_structured_approval_is_independent_of_chat_and_checks_every_remote_fact(self):
         record, _ = self.structured()
         self.decision()
