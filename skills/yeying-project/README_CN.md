@@ -75,7 +75,9 @@ python3 scripts/project_api.py projects
 
 `execution-inbox --project-id 8 --filter auto` 使用常规项目令牌查看本人待办。`execution-review --task-id 123` 只发一次读取请求，返回当前目标、执行报告、证据、关卡、下一步与预算，默认使用受限 Agent 令牌。只有常规令牌时明确加 `--profile project`。
 
-`solution_review` 显示方案待办、处理人、等待起点和简短意见。完整退回理由和原文通过 `proposal-status --include-document` 读取。
+查看方案时，用 `execution-inbox --project-id 8 --filter solution_mine` 列出等我处理的方案，改用 `solution_others` 查看正在等谁。服务端先按等待时间排序再分页。`solution_counts` 汇总两个分类，`solution_review` 显示处理人、等待秒数和简短意见。完整退回理由和原文通过 `proposal-status --include-document` 读取。旧服务可继续使用原分类。
+
+`execution-history --task-id 123` 用常规项目令牌读取最近 100 条关卡事件和服务端配对的等待区间，省略方案正文与长篇审批依据。没有可靠起点时不估算。查看当前结论与依据可用 `execution-review`。
 
 有权限的常规令牌可用 `execution-follow-up` 指派跟进，传入任务修订、跟进版本、跟进人、原因、下一步、复查时间与恢复条件。只记录待办。实际审批、修改人工跟进和结束跟进都在网页处理。版本冲突时先回读，参数见[执行接口](references/execution-api.md)。
 

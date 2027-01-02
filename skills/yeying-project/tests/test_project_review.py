@@ -174,6 +174,79 @@ class ProjectReviewTest(unittest.TestCase):
         row["solution_review"] = "invalid"
         self.invoke(args, {"items": [row]}, False)
 
+    def test_solution_inbox_uses_one_scoped_request_and_server_wait_for_each_queue(self):
+        for queue, seconds in (("mine", 0), ("others", 735), ("mine", None)):
+            selected = "solution_" + queue
+            args = ["execution-inbox", "--project-id", "3", "--filter", selected, "--page", "2"]
+            counts = {"mine": 51, "others": 51}
+            row = {"task": {"id": 6, "project_id": 3}, "automation": {"revision": 4},
+                   "solution_review": {"queue": queue, "waiting_seconds": seconds, "owner_ids": [12],
+                                       "document": "private-value"}}
+            response = {"items": [row], "filter": selected, "total": 51, "page": 2, "last_page": 2,
+                        "solution_counts": {**counts, "hidden": "private-value"}}
+            request, result = self.invoke(args, response)
+            request.assert_called_once_with({}, "GET", "/api/project/execution/workbench",
+                                            {"project_id": 3, "filter": selected, "page": 2})
+            self.assertEqual(result["solution_counts"], counts)
+            self.assertEqual(result["items"][0]["solution_review"],
+                             {"queue": queue, "waiting_seconds": seconds, "owner_ids": [12]})
+
+    def test_solution_queue_rejects_inconsistent_or_unsupported_answers_without_local_filtering(self):
+        args = ["execution-inbox", "--project-id", "3", "--filter", "solution_mine"]
+        row = {"task": {"id": 6, "project_id": 3}, "automation": {"revision": 4},
+               "solution_review": {"queue": "mine", "waiting_seconds": 97, "summary": "private-value"}}
+        data = {"filter": "solution_mine", "items": [row], "total": 1, "solution_counts": {"mine": 1, "others": 4}}
+        for response in ({"items": []}, {**data, "filter": "all"}, {**data, "total": 2},
+                         {**data, "solution_counts": {"mine": True, "others": 4}},
+                         {**data, "solution_counts": {"mine": 1, "others": -1}},
+                         *[{**data, "items": [{**row, "solution_review": card}]} for card in
+                           (None, {"queue": "others"}, {"queue": "mine", "waiting_seconds": -3},
+                            {"queue": "mine", "waiting_seconds": True})]):
+            request, _ = self.invoke(args, response, False)
+            self.assertEqual(request.call_count, 1)
+        _, result = self.invoke(["execution-inbox", "--project-id", "3"],
+                                {"items": [{**row, "solution_review": {"queue": None, "waiting_seconds": None}}]})
+        self.assertIsNone(result["items"][0]["solution_review"]["queue"])
+        self.assertNotIn("solution_counts", result)
+
+    def test_execution_history_is_one_project_request_and_keeps_only_compact_valid_waits(self):
+        args = ["execution-history", "--task-id", "12"]
+        raw = [{"id": 4, "kind": "solution", "action": "decision", "status": "approved", "revision": 6,
+                "reviewer_id": 7, "decided_by": 7, "actor_id": 7, "evidence": "private-value" + "审" * 9900,
+                "created_at": "2027-01-01T12:00:00Z", "proposal_version": "a" * 16, "legacy": False,
+                "proposal_snapshot": {"document": "private-value", "sha256": "private-value"},
+                "wait": {"phase": "review", "from_id": 2, "seconds": 93, "raw": "private-value"}}]
+        request, result = self.invoke(args, raw)
+        request.assert_called_once_with({}, "GET", "/api/project/gates/history", {"task_id": 12}, profile="project")
+        self.assertEqual(result["task_id"], 12)
+        self.assertEqual(result["items"][0]["wait"], {"phase": "review", "from_id": 2, "seconds": 93})
+        self.assertNotIn("proposal_snapshot", result["items"][0])
+        self.assertNotIn("evidence", result["items"][0])
+        self.assertNotIn("private-value", json.dumps(result, ensure_ascii=False))
+        for change in ({"kind": "task"}, {"revision": True}, {"action": "pending"}, {"status": "pending"},
+                       {"actor_id": {"extra": "private-value"}}):
+            request, _ = self.invoke(args, [{**raw[0], **change}], False)
+            self.assertEqual(request.call_count, 1)
+        for wait in ({"phase": "unknown", "from_id": 2, "seconds": 93}, {"phase": "review", "from_id": 0, "seconds": 93},
+                     {"phase": "review", "from_id": 2, "seconds": -1}, {"phase": "revision", "from_id": 2, "seconds": 93},
+                     {"phase": "review", "from_id": True, "seconds": 93}, {"phase": "review", "from_id": 4, "seconds": 0}):
+            request, _ = self.invoke(args, [{**raw[0], "wait": wait}], False)
+            self.assertEqual(request.call_count, 1)
+        request, _ = self.invoke(args, [{**raw[0], "action": "submitted"}], False)
+        self.assertEqual(request.call_count, 1)
+
+    def test_execution_history_preserves_zero_revision_wait_and_missing_intervals(self):
+        args = ["execution-history", "--task-id", "12"]
+        rejected = {"id": 9, "kind": "solution", "action": "decision", "status": "rejected", "revision": 2}
+        submitted = {"id": 10, "kind": "solution", "action": "submitted", "status": "pending", "revision": 3,
+                     "wait": {"phase": "revision", "from_id": 9, "seconds": 0}}
+        _, result = self.invoke(args, [submitted, rejected])
+        self.assertEqual(result["items"], [submitted, rejected])
+        _, empty = self.invoke(args, [])
+        self.assertEqual(empty, {"task_id": 12, "items": []})
+        for invalid in ([{**submitted, "status": "approved"}], [rejected] * 101, {"items": []}):
+            self.invoke(args, invalid, False)
+
     def test_compact_review_shows_structured_binding_without_inline_document(self):
         response = self.snapshot()
         gate = response["review"]["gates"]["solution"]

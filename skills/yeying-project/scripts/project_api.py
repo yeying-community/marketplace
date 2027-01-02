@@ -645,12 +645,17 @@ def main() -> int:
                 "project_id": project_review.positive(args.project_id), "filter": args.filter,
                 "page": project_review.positive(args.page),
             })
-            data = project_review.inbox_view(response, args.project_id)
+            data = project_review.inbox_view(response, args.project_id, args.filter)
         elif args.command == "execution-review":
             response = request_api(config, "GET", "/api/project/execution/one", {
                 "task_id": project_review.positive(args.task_id), "view": "review",
             }, profile=args.profile)
             data = project_review.review_view(response, args.task_id)
+        elif args.command == "execution-history":
+            task_id = project_review.positive(args.task_id)
+            response = request_api(config, "GET", "/api/project/gates/history", {"task_id": task_id},
+                                   profile="project")
+            data = project_review.history_view(response, task_id)
         elif args.command == "execution-follow-up":
             payload = project_review.follow_up_request(args)
             response = request_api(config, "POST", "/api/project/execution/followup", payload)

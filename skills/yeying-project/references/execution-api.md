@@ -15,11 +15,22 @@
 
 ```bash
 python3 scripts/project_api.py execution-inbox --project-id 8 --filter waiting --page 1
+python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_mine
+python3 scripts/project_api.py execution-inbox --project-id 8 --filter solution_others
 python3 scripts/project_api.py execution-review --task-id 123
 python3 scripts/project_api.py execution-review --task-id 123 --profile project
+python3 scripts/project_api.py execution-history --task-id 123
 ```
 
 `execution-inbox` 使用常规项目令牌，限定一个项目，列出当前账号参与、待审或负责跟进的任务。每页最多 50 条，返回实际分类、页码、总数和 `last_page`。默认 `auto`，翻页时传回实际分类。输出保留当前关卡类型、确认人离开项目提示、跟进、逾期、失败证据类型与运行状态，不复制配置提案、运行身份和完整事件。
+
+支持方案分流的服务在任一分类返回 `solution_counts.mine` 和 `solution_counts.others`，分别统计本人和他人当前处理的可见方案。`solution_mine` 与 `solution_others` 在分页前按等待时间从长到短排序。暂停、已结束、失效和已批准的方案不计入。未提交和退回归负责人，提交和重提归当前确认人，确认人失去权限后归负责人处理改派。权限与计数均按本次请求重新计算。
+
+`solution_review.queue` 为 `mine`、`others` 或 null。`waiting_seconds` 按服务端时间与本轮起点计算，0 表示刚开始，缺少可靠起点或暂停时为 null。等待时间不用于计算开发工时，也不触发催办。旧服务使用原分类时可以省略这些字段。显式请求方案分类时，若服务不支持、返回分类不一致或数量不符，命令报错，不会改查全部任务。
+
+`execution-history` 仅使用常规项目凭据读取 `/api/project/gates/history`。保留最近 100 条关卡事件的人员、结论状态和版本短标识，以及服务端配对的 `wait.phase`、起始日志 ID `wait.from_id` 和秒数 `wait.seconds`。省略审批依据、方案原文和完整 SHA。查看当前审批依据用 `execution-review`。缺少起点时不补算，0 秒表示同秒完成。
+
+`review` 从本轮提交算到决定，同版待审期间改派只重置工作台中当前确认人的等待时间。`revision` 从退回算到重提。两段均按自然经过时间统计，不能折算成实际工时。
 
 工作台的 `needs_proposal` 标记待发起的方案。审核摘要提供 `proposal_mode`、`proposal_id`、`proposal_version` 和 `proposal_sha256`，不展开正文。常规项目凭据可以通过[生命周期命令](lifecycle.md)单独回读原文。
 

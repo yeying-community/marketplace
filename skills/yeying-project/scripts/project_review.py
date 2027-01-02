@@ -22,8 +22,11 @@ GATE_FIELDS = (
     "proposal_mode", "proposal_id", "proposal_version", "proposal_sha256",
 )
 METRICS = ("runtime_seconds", "runs", "total_tokens", "cost_microusd")
+SOLUTION_FILTERS = {"solution_mine": "mine", "solution_others": "others"}
 GITHUB_SYNC_FIELDS = ("state", "attempts", "max_attempts", "last_attempt_at", "next_at", "failure_code", "hold")
 TESTER_FIELDS = ("suite", "suite_revision", "case_ids")
+HISTORY_FIELDS = ("id", "kind", "action", "status", "revision", "reviewer_id", "decided_by", "actor_id",
+                  "created_at", "proposal_version", "legacy")
 FACT_FIELDS = {
     "pr": (),
     "ci": ("check_count", "passed", "failed", "pending", "required_count", "missing_count", "missing_checks"),
@@ -36,12 +39,16 @@ FACT_FIELDS = {
 def add_commands(subparsers) -> None:
     inbox = subparsers.add_parser("execution-inbox", help="用常规令牌读取项目工作台的精简待办")
     inbox.add_argument("--project-id", type=int, required=True)
-    inbox.add_argument("--filter", choices=("auto", "review", "waiting", "running", "all"), default="auto")
+    inbox.add_argument("--filter", choices=("auto", "review", "waiting", "running", "all", *SOLUTION_FILTERS),
+                       default="auto", help="方案待办按等待时间排序，solution_mine 等我处理，solution_others 等他人处理")
     inbox.add_argument("--page", type=int, default=1)
 
     review = subparsers.add_parser("execution-review", help="一次读取审核摘要、当前证据和执行预算")
     review.add_argument("--task-id", type=int, required=True)
     review.add_argument("--profile", choices=("agent", "project"), default="agent", help="默认使用受限 Agent 令牌")
+
+    history = subparsers.add_parser("execution-history", help="读取人工关卡历史与已完成评审等待时间")
+    history.add_argument("--task-id", type=int, required=True)
 
     follow = subparsers.add_parser("execution-follow-up", help="用常规令牌设置跟进，不改变工作流或批准关卡")
     for name in ("task-id", "revision", "follow-up-version", "owner-id"):
@@ -133,10 +140,19 @@ def review_view(data: Any, task_id: int) -> dict:
     return {"server_time": data.get("server_time"), "review": result, "budget": budget}
 
 
-def inbox_view(data: Any, project_id: int) -> dict:
+def inbox_view(data: Any, project_id: int, requested_filter: str = "auto") -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         raise ReviewError("工作台响应格式无效")
     result = _fields(data, ("server_time", "filter", "page", "last_page", "total"))
+    queue = SOLUTION_FILTERS.get(requested_filter)
+    if "solution_counts" in data:
+        counts = _fields(data["solution_counts"], ("mine", "others"))
+        if len(counts) != 2 or any(type(value) is not int or value < 0 for value in counts.values()):
+            raise ReviewError("方案待办数量无效，请重新读取")
+        result["solution_counts"] = counts
+    if queue and (result.get("filter") != requested_filter or "solution_counts" not in result
+                  or type(result.get("total")) is not int or result["total"] != result["solution_counts"][queue]):
+        raise ReviewError("服务未返回对应的方案待办，请核对 Project 服务版本")
     result["items"] = []
     for item in data["items"]:
         row = _fields(item, ("state", "reviews", "rejected", "reviewer_left", "failed_evidence", "needs_proposal",
@@ -146,15 +162,50 @@ def inbox_view(data: Any, project_id: int) -> dict:
             raise ReviewError("工作台返回了其他项目的任务")
         row["task"] = task
         if item.get("solution_review") is not None:
-            row["solution_review"] = _fields(item["solution_review"], (
-                "status", "revision", "action", "owner_ids", "waiting_since", "proposal_id",
+            card = _fields(item["solution_review"], (
+                "status", "revision", "action", "owner_ids", "queue", "waiting_since", "waiting_seconds", "proposal_id",
                 "proposal_version", "summary", "decision_point", "revision_note", "return_reason",
             ))
+            seconds = card.get("waiting_seconds")
+            if (card.get("queue") not in (None, "mine", "others")
+                    or (seconds is not None and (type(seconds) is not int or seconds < 0))):
+                raise ReviewError("方案待办归属或等待时间无效，请重新读取")
+            row["solution_review"] = card
+        if queue and row.get("solution_review", {}).get("queue") != queue:
+            raise ReviewError("方案待办归属与请求不符，请重新读取")
         row.update(_fields(item.get("automation"), ("revision", "risk_level", "paused", "follow_up_version")))
         row["follow_up"] = _follow_up(item.get("follow_up"))
         row["run"] = None if item.get("run") is None else _fields(item["run"], ("id", "status"))
         result["items"].append(row)
     return result
+
+
+def history_view(data: Any, task_id: int) -> dict:
+    if not isinstance(data, list) or len(data) > 100:
+        raise ReviewError("关卡历史响应格式无效")
+    result = []
+    for raw in data:
+        item = _fields(raw, HISTORY_FIELDS)
+        if (not item or item.get("kind") not in ("solution", "deployment", "acceptance")
+                or item.get("action") not in ("submitted", "decision", "reassigned", "invalidated")
+                or type(item.get("id")) is not int or item["id"] < 1
+                or type(item.get("revision")) is not int or item["revision"] < 0
+                or any(isinstance(value, (list, dict)) for value in item.values())):
+            raise ReviewError("关卡历史记录无效")
+        wait = raw.get("wait")
+        if wait is not None:
+            clean = _fields(wait, ("phase", "from_id", "seconds"))
+            if (item["kind"] != "solution" or clean.get("phase") not in ("review", "revision")
+                    or type(clean.get("from_id")) is not int or not 0 < clean["from_id"] < item["id"]
+                    or type(clean.get("seconds")) is not int or clean["seconds"] < 0
+                    or (clean["phase"] == "review" and (item["action"] != "decision"
+                                                       or item.get("status") not in ("approved", "rejected")))
+                    or (clean["phase"] == "revision" and (item["action"] != "submitted"
+                                                         or item.get("status") != "pending"))):
+                raise ReviewError("评审等待时间与事件不匹配")
+            item["wait"] = clean
+        result.append(item)
+    return {"task_id": positive(task_id), "items": result}
 
 
 def follow_up_request(args: argparse.Namespace) -> dict:

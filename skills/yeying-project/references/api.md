@@ -32,7 +32,8 @@ Sort GET query parameters by name and encode with RFC 3986 rules. Array paramete
 | `status` | `POST /api/project/task/update` | 项目范围 |
 | `file-info` | `GET /api/project/task/filedetail` | 项目范围 |
 | `download` | `GET /api/project/task/filedown` | 项目范围 |
-| `execution-inbox` | `GET /api/project/execution/workbench` | Regular profile, explicit project ID, visible personal task rows |
+| `execution-inbox` | `GET /api/project/execution/workbench` | Regular profile, explicit project ID. Use `solution_mine` or `solution_others` for visible proposals sorted by wait time. |
+| `execution-history` | `GET /api/project/gates/history?task_id=…` | Regular profile, task visibility required. Up to 100 gate events and paired waits, omitting documents and written evidence. |
 | `execution-review` | `GET /api/project/execution/one?task_id=…&view=review` | Restricted profile by default, explicit `--profile project` for regular credentials |
 | `execution-follow-up` | `POST /api/project/execution/followup` | Regular profile, project or task lead, set only, both revisions required |
 | `execution-one` | `GET /api/project/task/one` and `/api/project/execution/one` | Agent profile with `agent_execution` scope |
